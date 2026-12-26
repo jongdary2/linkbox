@@ -1,0 +1,131 @@
+<!DOCTYPE html>
+<html lang="ko" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>링크박스 — 임시 보관과 북마크를 나누는 링크함</title>
+<meta name="description" content="잠깐 볼 링크(임시 보관)와 계속 쓸 북마크를 나눠 담는 로컬 우선 링크 보관함. 모든 링크는 이 기기 브라우저 안에만 저장됩니다.">
+<meta name="theme-color" content="#0f766e">
+<meta name="color-scheme" content="light dark">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="apple-mobile-web-app-title" content="링크박스">
+<meta name="format-detection" content="telephone=no">
+<link rel="manifest" href="./manifest.webmanifest">
+<link rel="icon" href="./icons/icon.svg" type="image/svg+xml">
+<link rel="icon" href="./icons/icon-192.png" type="image/png" sizes="192x192">
+<link rel="apple-touch-icon" href="./icons/apple-touch-icon.png">
+<script>
+/* 첫 화면 깜빡임 방지: 저장된 테마를 그리기 전에 적용 */
+(function () {
+  try {
+    var s = JSON.parse(localStorage.getItem('linkbox.settings') || '{}');
+    var t = s && s.theme ? s.theme : 'system';
+    var dark = t === 'dark' || (t === 'system' && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+    document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
+  } catch (e) {
+    document.documentElement.setAttribute('data-theme', 'light');
+  }
+})();
+</script>
+<link rel="stylesheet" href="./css/styles.css">
+</head>
+<body>
+
+<header class="topbar">
+  <div class="topbar-inner">
+    <div class="brand" aria-label="링크박스">
+      <span class="brand-logo" aria-hidden="true">📦</span>
+      <span class="brand-name">링크박스</span>
+      <span class="brand-ver">v1.0</span>
+    </div>
+    <div class="top-actions">
+      <button type="button" class="icon-btn" id="btn-theme" aria-label="다크 모드로 전환" title="다크 모드로 전환">🌙</button>
+      <button type="button" class="icon-btn" id="btn-settings" aria-label="설정" title="설정">⚙️</button>
+    </div>
+  </div>
+</header>
+
+<main class="wrap" id="main">
+  <p class="privacy-note">🔒 모든 링크는 <strong>이 기기 브라우저 안에만</strong> 저장됩니다 · 서버 전송 없음</p>
+
+  <div class="search-box">
+    <span class="search-ico" aria-hidden="true">🔍</span>
+    <input id="search" class="search-input" type="search" placeholder="제목 · 메모 · 태그 · 주소 검색" aria-label="링크 검색" autocomplete="off" enterkeyhint="search">
+    <button type="button" id="search-clear" class="search-clear" aria-label="검색어 지우기" hidden>✕</button>
+  </div>
+
+  <nav class="tabs" role="tablist" aria-label="보관함 탭">
+    <button type="button" class="tab" role="tab" data-tab="temp" aria-selected="true">📥 임시 보관 <span class="tab-count">0</span></button>
+    <button type="button" class="tab" role="tab" data-tab="bookmark" aria-selected="false">⭐ 북마크 <span class="tab-count">0</span></button>
+    <button type="button" class="tab" role="tab" data-tab="all" aria-selected="false">전체 <span class="tab-count">0</span></button>
+  </nav>
+
+  <div class="stale-row" id="stale-row" hidden>
+    <span class="stale-label">오래된 미열람</span>
+    <button type="button" class="chip-btn" data-stale="all" aria-pressed="true">전체</button>
+    <button type="button" class="chip-btn" data-stale="7" aria-pressed="false">7일+</button>
+    <button type="button" class="chip-btn" data-stale="30" aria-pressed="false">30일+</button>
+  </div>
+
+  <div class="filters">
+    <select id="filter-folder" class="select" aria-label="폴더 필터"><option value="all">폴더: 전체</option></select>
+    <select id="filter-source" class="select" aria-label="출처 필터"><option value="all">출처: 전체</option></select>
+    <select id="sort" class="select" aria-label="정렬">
+      <option value="pinned">정렬: 고정 우선</option>
+      <option value="new">정렬: 최신순</option>
+      <option value="old">정렬: 오래된순</option>
+    </select>
+    <div class="view-toggle" role="group" aria-label="보기 방식">
+      <button type="button" data-view="card" aria-pressed="true" aria-label="카드형 보기" title="카드형 보기">▦</button>
+      <button type="button" data-view="list" aria-pressed="false" aria-label="컴팩트 목록형 보기" title="목록형 보기">☰</button>
+    </div>
+  </div>
+
+  <div class="tags-row" id="tags-row" hidden></div>
+
+  <div class="result-bar">
+    <span id="result-count" aria-live="polite"></span>
+    <button type="button" class="link-btn" id="btn-reset-filters" hidden>필터 초기화</button>
+  </div>
+
+  <section id="list" class="list grid" aria-label="링크 목록"></section>
+  <div id="empty" class="empty" hidden></div>
+</main>
+
+<button type="button" id="fab" class="fab" aria-label="새 링크 추가">＋ 링크 추가</button>
+
+<div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+<div class="backdrop" id="sheet-backdrop" hidden>
+  <section class="sheet" id="sheet" role="dialog" aria-modal="true" aria-labelledby="sheet-title" tabindex="-1">
+    <div class="sheet-head">
+      <h2 id="sheet-title">링크 추가</h2>
+      <button type="button" class="icon-btn" id="sheet-close" aria-label="닫기" title="닫기">✕</button>
+    </div>
+    <div class="sheet-body" id="sheet-body"></div>
+  </section>
+</div>
+
+<div class="backdrop confirm-backdrop" id="confirm-backdrop" hidden>
+  <div class="sheet confirm-sheet" role="alertdialog" aria-modal="true" aria-labelledby="confirm-title" aria-describedby="confirm-msg">
+    <div class="sheet-head">
+      <h2 id="confirm-title">확인</h2>
+    </div>
+    <div class="sheet-body">
+      <p id="confirm-msg" class="confirm-msg"></p>
+      <div class="sheet-actions">
+        <button type="button" class="btn" id="confirm-cancel">취소</button>
+        <button type="button" class="btn primary" id="confirm-ok">확인</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script src="./js/db.js"></script>
+<script src="./js/sources.js"></script>
+<script src="./js/samples.js"></script>
+<script src="./js/app.js"></script>
+</body>
+</html>
