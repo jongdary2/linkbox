@@ -661,6 +661,7 @@ select.input {
 .set-block .btn { width: 100%; margin-top: 6px; justify-content: flex-start; padding: 0 14px; background: var(--surface); }
 .set-block .btn.primary { background: var(--accent); }
 .set-block .btn.danger { background: var(--surface); }
+.set-block .input-row .btn, .set-block .guide-url .btn { width: auto; flex: none; margin-top: 0; justify-content: center; padding: 0 18px; }
 .privacy-banner { background: var(--accent-soft); border-color: transparent; color: var(--accent-ink); }
 .privacy-banner strong { display: block; margin-bottom: 6px; font-size: .96rem; }
 .privacy-banner .hint { color: var(--text-2); }
@@ -668,7 +669,7 @@ select.input {
 
 .guide-url { display: flex; gap: 8px; margin: 8px 0; }
 .guide-url .input { flex: 1 1 auto; min-width: 0; background: var(--surface); font-size: .86rem; }
-.guide-url .btn { flex: none; margin-top: 0; padding: 0 16px; background: var(--accent); }
+.guide-url .btn { flex: none; margin-top: 0; padding: 0 18px; background: var(--accent); color: #fff; }
 
 .guide-list { margin: 0 0 4px; padding-left: 20px; font-size: .9rem; color: var(--text-2); }
 .guide-list li { margin: 6px 0; }

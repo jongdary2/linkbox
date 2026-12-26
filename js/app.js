@@ -249,7 +249,11 @@
   }
 
   function hideToast() {
-    if (els.toast) els.toast.classList.remove('show');
+    if (!els.toast) return;
+    els.toast.classList.remove('show');
+    setTimeout(function () {
+      if (els.toast && !els.toast.classList.contains('show')) els.toast.innerHTML = '';
+    }, 260);
   }
 
   function confirmDialog(opts) {
@@ -1448,13 +1452,17 @@
       folderNameById[f.id] = f.name;
     });
     var now = Date.now();
+    var searching = !!q;
     var items = activeLinks.filter(function (l) {
-      if (state.tab !== 'all' && l.kind !== state.tab) return false;
-      if (state.tab === 'temp') {
-        var unread = !l.read;
-        var age = now - (Date.parse(l.createdAt) || now);
-        if (state.stale === '7' && !(unread && age >= 7 * DAY)) return false;
-        if (state.stale === '30' && !(unread && age >= 30 * DAY)) return false;
+      // 검색어가 있으면 탭을 넘어 전체에서 찾는다(검색 결과가 탭 때문에 가려지지 않게).
+      if (!searching) {
+        if (state.tab !== 'all' && l.kind !== state.tab) return false;
+        if (state.tab === 'temp') {
+          var unread = !l.read;
+          var age = now - (Date.parse(l.createdAt) || now);
+          if (state.stale === '7' && !(unread && age >= 7 * DAY)) return false;
+          if (state.stale === '30' && !(unread && age >= 30 * DAY)) return false;
+        }
       }
       if (state.folderId !== 'all' && l.folderId !== state.folderId) return false;
       if (state.source !== 'all' && (l.source || 'web') !== state.source) return false;
@@ -1655,7 +1663,8 @@
       srcKeys
         .map(function (k) {
           var s = SRC.sourceByKey(k);
-          return '<option value="' + esc(k) + '">' + esc(s.icon + ' ' + s.label) + ' (' + srcCounts[k] + ')</option>';
+          var optLabel = s.icon && s.icon !== s.label ? s.icon + ' ' + s.label : s.label;
+          return '<option value="' + esc(k) + '">' + esc(optLabel) + ' (' + srcCounts[k] + ')</option>';
         })
         .join('');
     els.sourceFilter.value = state.source;
@@ -1704,7 +1713,11 @@
       els.list.innerHTML = items.map(cardHTML).join('');
     }
 
-    els.resultCount.textContent = items.length + '개 표시' + (activeLinks.length !== items.length ? ' / 전체 ' + activeLinks.length + '건' : '');
+    var qActive = !!state.q.trim();
+    els.resultCount.textContent =
+      (qActive ? '검색 결과 ' : '') +
+      items.length + '개 표시' +
+      (activeLinks.length !== items.length ? ' / 전체 ' + activeLinks.length + '건' : '');
     els.resetFilters.hidden = !hasActiveFilters();
   }
 

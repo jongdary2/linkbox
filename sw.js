@@ -5,7 +5,7 @@
  * - Android PWA 공유 타깃(manifest.webmanifest의 share_target)으로 열린
  *   './?title=...&text=...&url=...' 내비게이션도 index.html로 응답한다.
  */
-var CACHE = 'linkbox-v1.0.0';
+var CACHE = 'linkbox-v1.0.1';
 
 var ASSETS = [
   './',
