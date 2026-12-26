@@ -5,16 +5,16 @@
  * - Android PWA 공유 타깃(manifest.webmanifest의 share_target)으로 열린
  *   './?title=...&text=...&url=...' 내비게이션도 index.html로 응답한다.
  */
-var CACHE = 'linkbox-v1.0.1';
+var CACHE = 'linkbox-v1.0.2';
 
 var ASSETS = [
   './',
   './index.html',
-  './css/styles.css',
-  './js/db.js',
-  './js/sources.js',
-  './js/samples.js',
-  './js/app.js',
+  './css/styles.css?v=1.0.1',
+  './js/db.js?v=1.0.1',
+  './js/sources.js?v=1.0.1',
+  './js/samples.js?v=1.0.1',
+  './js/app.js?v=1.0.1',
   './manifest.webmanifest',
   './icons/icon.svg',
   './icons/icon-192.png',
@@ -70,7 +70,8 @@ self.addEventListener('fetch', function (event) {
   if (url.origin !== self.location.origin) return;
 
   event.respondWith(
-    fetch(req)
+    // no-cache: 브라우저 HTTP 캐시(max-age=600)를 건너뛰고 서버에 최신 여부를 확인한다.
+    fetch(req, { cache: 'no-cache' })
       .then(function (res) {
         if (res && res.ok && res.type === 'basic') {
           var copy = res.clone();
