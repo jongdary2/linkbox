@@ -1247,6 +1247,10 @@
     if (s.syncing) return '🔄 동기화 중…';
     var parts = [];
     if (s.pendingCount) parts.push('대기 중 변경 ' + s.pendingCount + '건');
+    var errCount = (s.conflicts || []).filter(function (c) {
+      return c.kind === 'sync_error';
+    }).length;
+    if (errCount) parts.push('보류된 동기화 오류 ' + errCount + '건(충돌·보류 기록)');
     if (s.maxAttempts >= 5) parts.push('자동 재시도 5회 이상 실패 — "지금 동기화"를 눌러 다시 시도해 주세요');
     if (s.lastError) parts.push('최근 오류: ' + s.lastError);
     if (s.lastSync) parts.push('마지막 동기화: ' + fmtDate(s.lastSync));
@@ -1499,7 +1503,7 @@
         kids.push(h('button', { type: 'button', class: 'btn primary', id: 'btn-sync-now', text: '🔄 지금 동기화' }));
         kids.push(h('button', { type: 'button', class: 'btn', id: 'btn-sync-logout', text: '🚪 로그아웃 (이 기기 데이터 유지)' }));
         kids.push(h('button', { type: 'button', class: 'btn danger', id: 'btn-sync-logout-delete', text: '🗑️ 이 기기 데이터 삭제 후 로그아웃' }));
-        kids.push(h('h4', { class: 'sync-subhead', text: '충돌 기록 (' + (s.conflicts || []).length + ') · 7일 · 최대 50건' }));
+        kids.push(h('h4', { class: 'sync-subhead', text: '충돌·보류 기록 (' + (s.conflicts || []).length + ') · 7일 · 최대 50건' }));
         if (!s.conflicts || !s.conflicts.length) {
           kids.push(h('p', { class: 'hint', text: '충돌 기록이 없습니다.' }));
         } else {
@@ -1508,7 +1512,21 @@
               'div',
               { class: 'conflict-list' },
               s.conflicts.map(function (c) {
-                var title = (c.before && c.before.title) || (c.after && c.after.title) || c.linkId || '링크';
+                var isSyncError = c.kind === 'sync_error';
+                var title = (c.before && c.before.title) || (c.after && c.after.title) || c.title || c.linkId || '링크';
+                if (isSyncError) {
+                  var errMsg = (c.error && c.error.message) || '동기화 보류';
+                  return h(
+                    'div',
+                    { class: 'conflict-row' },
+                    h(
+                      'div',
+                      { class: 'conflict-info' },
+                      h('span', { class: 'conflict-title', text: '⚠️ ' + title + ' — ' + errMsg }),
+                      h('span', { class: 'conflict-time', text: fmtDate(c.createdAt) + ' · 동기화에서 제외됨' })
+                    )
+                  );
+                }
                 return h(
                   'div',
                   { class: 'conflict-row' },
@@ -2206,7 +2224,8 @@
   /* ============================ 병합 시트 ============================ */
 
   function buildMergeSheet(opts) {
-    var p = opts.preview || { total: 0, merged: 0, upload: 0, reissued: 0, tombstones: 0 };
+    var p = opts.preview || { total: 0, merged: 0, upload: 0, reissued: 0, tombstones: 0, tombstonesIgnored: 0 };
+    var ignoredTombstones = p.tombstonesIgnored || 0;
     var root = h(
       'div',
       null,
@@ -2223,9 +2242,17 @@
         'div',
         { class: 'set-block merge-stats' },
         h('p', { class: 'merge-line', id: 'merge-line', text: '로컬 ' + p.total + '건 → 중복 병합 ' + p.merged + '건 · 새로 올림 ' + p.upload + '건 · id 재발급 ' + p.reissued + '건 · 톰스톤 ' + p.tombstones + '건' }),
+        ignoredTombstones
+          ? h('p', {
+              class: 'hint merge-tombstone-note',
+              id: 'merge-tombstone-note',
+              text: '로컬 삭제 기록 ' + ignoredTombstones + '건은 서버 링크 보호를 위해 유지(무시)됩니다'
+            })
+          : null,
         h('ul', { class: 'merge-rules' },
           h('li', { text: '같은 링크: 메모는 더 긴 것, 태그는 합집합, 북마크 우선, 제목은 더 긴 것' }),
-          h('li', { text: '어느 한쪽에든 삭제(톰스톤)가 있으면 삭제 유지 — 충돌 기록에서 되돌릴 수 있어요' }),
+          h('li', { text: '서버에 이미 있는 링크는 로컬 삭제 기록(톰스톤)이 있어도 삭제하지 않고 유지 — 서버에 같은 링크 행이 없을 때만 로컬 삭제 기록을 올립니다' }),
+          h('li', { text: '서버 행이 삭제(톰스톤) 상태면 그대로 삭제 유지 — 충돌 기록에서 되돌릴 수 있어요' }),
           h('li', { text: 'id가 같은데 URL이 다르면 로컬 링크에 새 id를 발급해 서버 행을 덮지 않아요' })
         ),
         h('p', { class: 'merge-progress', id: 'merge-progress', role: 'status', hidden: true })
@@ -3346,7 +3373,10 @@
   function handleLaunchParams() {
     if (!location.search) return;
     var p = new URLSearchParams(location.search);
-    var hasAdd = p.has('add');
+    // add=는 URLSearchParams로 읽으면 비인코딩 '+'가 공백이 되고 비인코딩 URL 안의 '&'에서 값이 끊긴다.
+    // 따라서 location.search 원문에서 직접 꺼낸다(url.js parseAddParam).
+    var addParsed = URLX.parseAddParam(location.search);
+    var hasAdd = addParsed.found;
     var urlParam = p.get('url');
     var textParam = p.get('text') || '';
     var titleParam = p.get('title') || '';
@@ -3364,18 +3394,7 @@
     var shareCount = 0;
 
     if (hasAdd) {
-      rawUrl = p.get('add');
-      if (rawUrl != null) {
-        var v = rawUrl;
-        if (!/^https?:\/\//i.test(v.trim())) {
-          try {
-            v = decodeURIComponent(v);
-          } catch (e) {
-            /* 인코딩 안 된 값은 원문 사용 */
-          }
-        }
-        rawUrl = v;
-      }
+      rawUrl = addParsed.value;
     }
     if ((rawUrl == null || !rawUrl.trim()) && urlParam) {
       rawUrl = urlParam;

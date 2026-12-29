@@ -76,12 +76,13 @@ sync_meta  { key, value }        // activeOwnerTag, cursor:<owner>, mergeState, 
    - 로컬 개발 시 `http://localhost:<PORT>/`
 4. **Authentication → Email Templates → Magic Link** 본문에 6자리 코드를 쓰려면 `{{ .Token }}`을 포함한다. (기본 템플릿은 매직링크만 보낼 수 있음)
 5. **Project Settings → API**에서 **Project URL**과 **Publishable (Anon) 공개 키**를 복사해 앱 설정(⚙️)의 `☁️ 선택적 클라우드 동기화`에 넣고 **연결 설정 저장**을 누른다.
-6. 이메일을 넣고 **6자리 인증 코드 받기** → 메일의 코드를 입력하고 **로그인**을 누른다. 처음 로그인하면 로컬 링크 병합 미리보기(`N건 → 중복 병합 M · 새로 올림 K · id 재발급 J · 톰스톤 T`)가 뜨고 **[병합하기]**를 눌러야 올라간다.
+6. 이메일을 넣고 **6자리 인증 코드 받기** → 메일의 코드를 입력하고 **로그인**을 누른다. 처음 로그인하면 로컬 링크 병합 미리보기(`N건 → 중복 병합 M · 새로 올림 K · id 재발급 J · 톰스톤 T`)가 뜨고 **[병합하기]**를 눌러야 올라간다. 로컬의 삭제 기록(톰스톤)과 같은 URL의 살아있는 서버 행이 있으면 서버 링크를 보호하기 위해 로컬 삭제 기록은 무시되며 미리보기에 `로컬 삭제 기록 N건은 서버 링크 보호를 위해 유지(무시)됩니다`로 표시된다.
 7. 이후 앱 열기·포커스 복귀·온라인 복귀·수동 `🔄 지금 동기화` 때 outbox를 올리고 증분 pull을 한다. 앱 열기 시 `links`를 1행 `select`하는 가벼운 활동 ping을 보내지만 **무료 프로젝트 일시중지는 100% 막아 주지 않는다.** 경고 메일을 받으면 대시보드에서 프로젝트를 열거나 앱을 실행하고, 일시중지되면 **1년 안에** 대시보드의 **Resume project**로 복구한다.
 
 ### 🔑 키 보안 원칙 — Anon(Publishable) vs service_role
 
-- **브라우저에 넣어도 되는 것**: Project URL, Publishable(Anon) 공개 키. 단, **`supabase/schema.sql`의 RLS가 켜져 있을 때만 안전**하다. 정적 사이트(GitHub Pages)는 응답 헤더를 못 쓰므로 `index.html`의 meta CSP로 `script-src 'self'`, `connect-src 'self' https://*.supabase.co`를 걸어 두었다.
+- **브라우저에 넣어도 되는 것**: Project URL, Publishable(Anon) 공개 키. 단, **`supabase/schema.sql`의 RLS가 켜져 있을 때만 안전**하다. 정적 사이트(GitHub Pages)는 응답 헤더를 못 쓰므로 `index.html`의 meta CSP로 `script-src 'self'`, `img-src 'self' data:`, `connect-src 'self' https://*.supabase.co`를 걸어 두었다.
+- 매직링크 리다이렉트(`#access_token=...`)는 JWT `iss`가 설정한 Project URL(`https://<ref>.supabase.co/auth/v1`)과 다르면 받아들이지 않는다. 현재는 Supabase implicit 흐름을 읽으며, 토큰이 URL 해시·브라우저 기록에 남지 않도록 **향후 Supabase PKCE 흐름(`/auth/v1/token?grant_type=pkce` + `code_challenge`)으로 전환을 권장**한다.
 - **절대 넣지 않는 것**: `service_role` 키(RLS 우회), `sb_secret_...` 키, DB 비밀번호, JWT secret. 이 앱은 `service_role` 입력 칸을 만들지 않으며, 설정 검증에서도 `sb_secret_`·`service_role` JWT·anon이 아닌 키를 거부한다. `service_role`은 서버 함수 환경변수에만 쓰는 것이 원칙이며 이 앱에는 서버 함수가 없다.
 - `.env`·실제 키·이메일·비밀번호를 저장소에 커밋하지 않는다. 키가 노출되면 Supabase에서 즉시 재발급한다.
 - 로그인은 비밀번호 저장 구조가 없고 이메일 OTP(6자리)를 기본으로 한다. iOS Safari와 홈 화면 앱은 저장소가 분리되어 매직링크가 Safari로 열릴 수 있으므로, **홈 화면 앱에서도 같은 이메일로 한 번 로그인**해야 한다.
@@ -90,7 +91,10 @@ sync_meta  { key, value }        // activeOwnerTag, cursor:<owner>, mergeState, 
 ### 동기화·충돌 규칙 요약
 
 - 모든 쓰기는 먼저 IndexedDB에 저장하고, 로그인 계정이면 `outbox`에 쌓는다. 온라인이 될 때 seq 순서대로 배치 ≤50건을 올리고, 응답을 받은 항목만 ack한다.
-- 배치 실패 시 지수 백오프(2초 → 최대 5분), 항목별 `attempts` 기록. 5회 이상 실패하면 설정에 "지금 동기화"로 수동 재시도 안내.
+- 배치 실패 시 지수 백오프(2초 → 최대 5분). 일시 오류(네트워크·5xx·401/403/408/429)는 **실패한 outbox 항목의 `attempts`만** 올리고 다음 기회에 다시 시도한다. 영구 오류(4xx 중 401/403/408/429 제외, 22xxx·23502/23503/23514 등) 또는 단일 항목 `attempts >= 5`이면 그 항목만 `conflicts`에 `kind: 'sync_error'`로 격리하고 outbox에서 빼서 뒤 항목은 계속 동기화한다. 설정의 `충돌·보류 기록`에 표시된다.
+- `tag_events`의 `created_at`은 클라이언트가 보내지 않는다. 서버 default `now()`와 `before insert` 트리거(`clock_timestamp()`)가 시각을 정한다. `tag_events` push가 23503(FK 위반)이면 `link_id: null`로 1회 재시도한다.
+- 증분 pull은 `(server_updated_at, id)` / `(created_at, id)` 복합 커서(`or=(ts.gt.T,and(ts.eq.T,id.gt.I))`, `order=ts.asc,id.asc`)로 50건·100건 페이지 경계에서 같은 시각의 행이 빠지지 않는다. `links.server_updated_at`·`tag_events.created_at`은 `clock_timestamp()`로 행마다 실제 기록 시각을 찍는다.
+- 병합에서 로컬 톰스톤은 서버에 같은 `url_norm`/`id` 행이 **없을 때만** 새 행으로 올라간다. 서버에 같은 링크 행(살아있음)이 있으면 로컬 삭제 기록을 무시하고 서버 행을 살려 둔다.
 - 다중 탭은 Web Locks(`linkbox-sync`)로 한 탭만 동기화하고, 미지원 환경은 BroadcastChannel 하트비트의 가장 작은 tabId가 리더다. 완료 후 `{type:'synced'}`를 브로드캐스트해 다른 탭이 다시 읽는다.
 - LWW는 **서버 `server_updated_at`**만 본다. 동률이면 `device_id` 사전순, 그래도 같으면 `id` 사전순. 톰스톤도 같은 비교 대상이다. `client_updated_at`은 표시·병합 보조에만 쓴다.
 - 수정은 `PATCH ... ?id=eq.<id>&version=eq.<기대값>` 낙관적 잠금. 반환 행이 0이면 그 행을 pull → 로컬이 바꾼 필드만 재병합 → 새 version으로 재시도(최대 3회). 3회 실패는 `충돌 — 다시 시도` 상태로 남긴다.
@@ -120,7 +124,7 @@ sync_meta  { key, value }        // activeOwnerTag, cursor:<owner>, mergeState, 
 ```bash
 node tests/unit.test.mjs          # normalizeUrl · 태그 추천 · LWW/병합 순수 함수 단위 테스트
 python3 tests/browser_smoke.py    # Playwright Chromium 로컬 정적 서버 스모크(390px/데스크톱·XSS·?add=·share_target·콘솔 오류 0건)
-python3 tests/browser_sync_mock.py # Supabase REST/Auth 모의 응답으로 OTP 로그인·병합·outbox·LWW·충돌 재병합·톰스톤 검증(외부 네트워크 없음)
+python3 tests/browser_sync_mock.py # Supabase REST/Auth 모의 응답으로 OTP 로그인·병합·outbox·LWW·충돌 재병합·톰스톤·복합 커서·오류 격리 검증(외부 네트워크 없음)
 ```
 
 브라우저 테스트는 `python3 -m http.server`로 저장소를 띄우고 Playwright Chromium으로 확인합니다. 외부 네트워크·실제 Supabase 프로젝트는 쓰지 않습니다.

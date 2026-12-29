@@ -100,6 +100,7 @@ def main():
             page.click('.tab[data-tab="temp"]')
             csp = page.locator('meta[http-equiv="Content-Security-Policy"]').get_attribute("content")
             check("script-src 'self'" in csp and "connect-src 'self' https://*.supabase.co" in csp, "CSP meta 적용")
+            check("img-src 'self' data:;" in csp and "img-src 'self' data: https:" not in csp, f"CSP img-src는 self·data만 허용 (실제 {csp})")
             note = page.locator("#privacy-note").inner_text()
             check("이 기기 브라우저 안에만" in note, "기본 로컬 저장 안내 문구")
             sw = page.evaluate("document.documentElement.scrollWidth <= window.innerWidth + 1")
@@ -153,6 +154,16 @@ def main():
             page.wait_for_selector("#sheet-backdrop", state="hidden")
             page.wait_for_timeout(120)
             check(any("공유 제목" in t for t in page.locator(".card-title").all_inner_texts()), "공유 링크 저장 완료")
+
+            # 4-1) 비인코딩 ?add= 주소: &와 +가 끊기지 않고 원본 주소 그대로 프리필
+            raw_add_url = "https://example.com/?a=1&b=2&c=x+y"
+            page.goto(base + "?add=" + raw_add_url, wait_until="load")
+            page.wait_for_selector("#link-form")
+            check(page.input_value("#f-url") == raw_add_url, f"비인코딩 ?add= URL의 &와 +가 보존됨 (실제 {page.input_value('#f-url')})")
+            check(page.evaluate("location.search") == "", "비인코딩 ?add= 처리 후 쿼리 제거")
+            page.click("#sheet-close")
+            page.wait_for_selector("#sheet-backdrop", state="hidden")
+            page.wait_for_timeout(120)
 
             # 5) 폼 URL 검증(javascript:/data:) + XSS + 태그 추천 칩 + 추천 안 함
             page.click("#fab")

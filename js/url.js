@@ -71,6 +71,7 @@
     keys.forEach(function (k) {
       if (/^utm_/i.test(k) || /^(fbclid|gclid)$/i.test(k)) params.delete(k);
     });
+    params.sort(); // 쿼리 파라미터 순서와 무관하게 같은 키로 묶는다 (?a=1&b=2 == ?b=2&a=1)
     var qs = params.toString();
     var path = u.pathname.replace(/\/+$/, '');
     if (path === '') path = '/';
@@ -112,6 +113,48 @@
     return list.length ? list[0] : '';
   }
 
+  // location.search 원문에서 add= 값을 꺼낸다.
+  // URLSearchParams는 비인코딩 '+'를 공백으로 바꾸고 비인코딩 URL 안의 '&'에서 값을 끊는다.
+  // - 값이 http(s)://로 시작하는 비인코딩 원본 주소면, '&' 뒤 이어지는 조각도 주소의 쿼리로 보고 끝까지 잇는다.
+  //   단 알려진 앱 파라미터(title=, note=, kind=, text=, url=)로 시작하는 조각부터는 앱 파라미터로 본다(share_target 등과 구분).
+  // - 그 밖에는 다음 '&'까지를 값으로 보고 decodeURIComponent를 시도하되 '+'는 공백으로 바꾸지 않는다.
+  var ADD_STOP_RE = /^(title|note|kind|text|url)=/i;
+
+  function parseAddParam(search) {
+    var s = String(search == null ? '' : search);
+    if (!s) return { found: false, value: null };
+    if (s.charAt(0) === '?') s = s.slice(1);
+    var re = /(^|&)add=/g;
+    var m = re.exec(s);
+    if (!m) return { found: false, value: null };
+    var rest = s.slice(m.index + m[1].length + 4);
+    var value;
+    if (/^\s*https?:\/\//i.test(rest)) {
+      var end = rest.length;
+      var pos = 0;
+      while (true) {
+        var amp = rest.indexOf('&', pos);
+        if (amp === -1) break;
+        var after = rest.slice(amp + 1);
+        if (ADD_STOP_RE.test(after)) {
+          end = amp;
+          break;
+        }
+        pos = amp + 1;
+      }
+      value = rest.slice(0, end);
+    } else {
+      var amp2 = rest.indexOf('&');
+      var enc = amp2 === -1 ? rest : rest.slice(0, amp2);
+      try {
+        value = decodeURIComponent(enc);
+      } catch (e) {
+        value = enc;
+      }
+    }
+    return { found: true, value: value };
+  }
+
   global.LinkBoxUrl = {
     cleanUrl: cleanUrl,
     normalizeUrl: normalizeUrl,
@@ -120,6 +163,7 @@
     isSafeHttpUrl: isSafeHttpUrl,
     extractUrls: extractUrls,
     extractFirstUrl: extractFirstUrl,
+    parseAddParam: parseAddParam,
     stripControl: stripControl
   };
 })(typeof window !== 'undefined' ? window : globalThis);

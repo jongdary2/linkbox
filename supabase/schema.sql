@@ -37,7 +37,9 @@ create table public.tag_events (                              -- 태그 추천 �
 );
 create index tag_events_owner_created_idx on public.tag_events (owner_id, created_at desc);
 
--- 2) 서버 트리거: server_updated_at · version은 서버에서만 채운다 ----------------
+-- 2) 서버 트리거: server_updated_at · version · tag_events.created_at은 서버에서만 채운다 ----------------
+-- now()는 트랜잭션 시작 시각이라 같은 트랜잭션의 여러 행이 같은 시각을 갖고, 긴 트랜잭션이 끝날 때
+-- 커서가 역전될 수 있다. clock_timestamp()로 행마다 실제 기록 시각을 찍는다.
 create or replace function public.links_before_write()
 returns trigger
 language plpgsql
@@ -46,15 +48,15 @@ as $$
 begin
   if tg_op = 'INSERT' then
     new.version           := 1;          -- 클라이언트가 보낸 version 무시
-    new.server_updated_at := now();      -- 클라이언트가 보낸 값 무시
-    new.client_updated_at := coalesce(new.client_updated_at, now());
+    new.server_updated_at := clock_timestamp(); -- 클라이언트가 보낸 값 무시
+    new.client_updated_at := coalesce(new.client_updated_at, clock_timestamp());
   elsif tg_op = 'UPDATE' then
     if new.owner_id is distinct from old.owner_id then
       raise exception 'owner_id is immutable';
     end if;
     new.id                := old.id;
     new.version           := old.version + 1;
-    new.server_updated_at := now();
+    new.server_updated_at := clock_timestamp();
   end if;
   new.title := left(new.title, 200);
   new.memo  := left(new.memo, 2000);
@@ -65,6 +67,22 @@ $$;
 create trigger links_before_write_trg
 before insert or update on public.links
 for each row execute function public.links_before_write();
+
+-- tag_events.created_at: 클라이언트가 임의 시각을 보내도 서버 시각으로 덮어쓴다.
+create or replace function public.tag_events_before_insert()
+returns trigger
+language plpgsql
+set search_path = public
+as $$
+begin
+  new.created_at := clock_timestamp();
+  return new;
+end;
+$$;
+
+create trigger tag_events_before_insert_trg
+before insert on public.tag_events
+for each row execute function public.tag_events_before_insert();
 
 -- 3) RLS 정책 + 기본 권한(revoke) ---------------------------------------------
 alter table public.links      enable row level security;
@@ -109,8 +127,8 @@ create policy "tag_events_owner_insert" on public.tag_events
     )
   );
 
--- 선택: 앞으로 public에 새 테이블을 만들어도 anon에 기본 권한이 붙지 않게 한다.
-alter default privileges in schema public revoke all on tables from anon;
+-- 선택: 앞으로 public에 새 테이블을 만들어도 anon·authenticated에 기본 권한이 붙지 않게 한다.
+alter default privileges in schema public revoke all on tables from anon, authenticated;
 
 -- ============================================================================
 -- 적용 후 확인 시나리오 (다른 계정 토큰/anon 키로 직접 확인)

@@ -17,6 +17,7 @@
   var CLOUD_KEYS = ['url', 'url_norm', 'title', 'memo', 'tags', 'bucket', 'deleted_at', 'client_updated_at'];
   var PATCH_KEYS = ['url', 'url_norm', 'title', 'memo', 'tags', 'bucket', 'deleted_at'];
   var MAX_LOCAL_LINKS = 5000;
+  var MAX_ITEM_ATTEMPTS = 5; // 단일 outbox 항목이 이 횟수만큼 실패하면 오류 보관소로 격리한다
 
   var state = {
     syncing: false,
@@ -340,6 +341,15 @@
     return session;
   }
 
+  // JWT iss 클레임이 설정한 프로젝트 URL(Supabase는 https://<ref>.supabase.co/auth/v1)과 같은지 가벼운 방어.
+  function jwtIssuerMatches(iss, projectUrl) {
+    if (!iss || !projectUrl) return false;
+    var expected = String(projectUrl).replace(/\/+$/, '') + '/auth/v1';
+    return String(iss).replace(/\/+$/, '') === expected;
+  }
+
+  // 참고: 현재 매직링크는 Supabase implicit 흐름(#access_token=...)을 읽는다.
+  //   토큰이 URL 해시·브라우저 기록에 남지 않도록 향후 Supabase PKCE 흐름(/auth/v1/token?grant_type=pkce + code_challenge)으로의 전환을 권장한다.
   function handleAuthRedirect() {
     if (typeof global.location === 'undefined') return null;
     var hash = String(global.location.hash || '');
@@ -364,7 +374,14 @@
     var profile = null;
     try {
       var jwt = parseJwtPayload(access);
-      if (jwt && jwt.sub) profile = { id: jwt.sub, email: jwt.email || '' };
+      if (jwt && jwt.sub) {
+        // 발급처(iss)가 설정한 프로젝트가 아니면 토큰을 받아들이지 않는다.
+        if (!jwt.iss || !jwtIssuerMatches(jwt.iss, cfg.url)) {
+          emit({ lastError: '로그인 토큰이 이 프로젝트에서 발급되지 않았어요. 다시 로그인해 주세요.' });
+          return null;
+        }
+        profile = { id: jwt.sub, email: jwt.email || '' };
+      }
     } catch (e) {}
     if (!profile) return null;
     var session = saveSession({
@@ -606,9 +623,12 @@
       var rec = {
         id: generateId(),
         ownerTag: conflict.ownerTag || 'local',
+        kind: conflict.kind || 'conflict',
         linkId: conflict.linkId,
+        title: conflict.title || '',
         before: conflict.before || null,
         after: conflict.after || null,
+        error: conflict.error || null,
         createdAt: conflict.createdAt || new Date().toISOString()
       };
       await DB.putStore('conflicts', rec);
@@ -637,6 +657,7 @@
     var DB = global.LinkBoxDB;
     var c = await DB.getStore('conflicts', conflictId);
     if (!c) throw new SyncError('NOT_FOUND', '충돌 기록을 찾을 수 없어요.');
+    if (c.kind === 'sync_error' || !c.before) throw new SyncError('NOT_FOUND', '되돌릴 수 있는 충돌 기록이 아니에요.');
     var link = await DB.getStore('links', c.linkId);
     if (!link) throw new SyncError('NOT_FOUND', '되돌릴 링크를 찾을 수 없어요.');
     var before = c.before || {};
@@ -821,19 +842,38 @@
     return Array.isArray(res) ? res : res ? [res] : [];
   }
 
-  async function pushTagEvent(uid, entry) {
-    var ev = entry.patch || entry;
-    var row = {
+  function tagEventRow(uid, ev, entry, linkId) {
+    // created_at은 보내지 않는다 — 서버 default/트리거(clock_timestamp())가 시각을 정한다.
+    return {
       id: ev.id || entry.id,
       owner_id: uid,
-      link_id: ev.linkId || null,
+      link_id: linkId || null,
       tag: ev.tag,
-      action: ev.action,
-      created_at: ev.createdAt || entry.createdAt || new Date().toISOString()
+      action: ev.action
     };
+  }
+
+  async function pushTagEvent(uid, entry) {
+    var ev = entry.patch || entry;
+    var linkId = ev.linkId || null;
     try {
-      await restFetch('POST', 'tag_events', row, 'return=minimal');
+      await restFetch('POST', 'tag_events', tagEventRow(uid, ev, entry, linkId), 'return=minimal');
     } catch (err) {
+      // 23503(FK 위반: 링크가 아직 서버에 없거나 삭제됨)이면 link_id를 비우고 1회만 재시도한다.
+      // 그래도 실패하면 위로 던져 flushOutbox가 CHECK/영구 오류와 동일하게 격리한다.
+      // (409는 FK 23503과 UNIQUE 23505 둘 다 409로 오므로 코드로 구분한다.)
+      if (err.pgCode === '23503') {
+        if (linkId) {
+          try {
+            await restFetch('POST', 'tag_events', tagEventRow(uid, ev, entry, null), 'return=minimal');
+            return;
+          } catch (err2) {
+            if (err2.status === 409 || err2.pgCode === '23505') return;
+            throw err2;
+          }
+        }
+        throw err;
+      }
       // 이미 올라간 이벤트(재시도 중복)는 성공으로 본다.
       if (err.status === 409 || err.pgCode === '23505') return;
       throw err;
@@ -894,32 +934,59 @@
     return local;
   }
 
+  // (시각, id) 복합 커서 — 같은 server_updated_at/created_at이 페이지 경계(50·100건)에 걸려도 행이 빠지지 않는다.
+  // sync_meta에는 JSON 문자열로 저장하고, 이전 버전의 단일 시각 문자열 커서도 하위호환으로 읽는다.
+  function parseCursor(raw) {
+    if (!raw) return null;
+    if (typeof raw === 'object') return raw.ts ? { ts: raw.ts, id: raw.id || null } : null;
+    var s = String(raw);
+    if (!s) return null;
+    if (s.charAt(0) === '{') {
+      try {
+        var o = JSON.parse(s);
+        if (o && o.ts) return { ts: o.ts, id: o.id || null };
+      } catch (e) {}
+    }
+    return { ts: s, id: null }; // v1.1 초기 단일 시각 커서
+  }
+
+  function serializeCursor(c) {
+    return c && c.ts ? JSON.stringify({ ts: c.ts, id: c.id || null }) : '';
+  }
+
+  function cursorFromRow(row, tsField) {
+    return row && row[tsField] ? { ts: row[tsField], id: row.id || null } : null;
+  }
+
+  // PostgREST 필터: ts가 더 크거나, 같은 ts면 id가 더 큰 행 (or=(ts.gt.T,and(ts.eq.T,id.gt.I)))
+  function compositeCursorFilter(tsCol, cur) {
+    if (!cur || !cur.ts) return '';
+    if (!cur.id) return '&' + tsCol + '=gt.' + encodeURIComponent(cur.ts);
+    var expr = '(' + tsCol + '.gt.' + cur.ts + ',and(' + tsCol + '.eq.' + cur.ts + ',id.gt.' + cur.id + '))';
+    return '&or=' + encodeURIComponent(expr);
+  }
+
   async function pull(uid, ownerTag) {
     var DB = global.LinkBoxDB;
     var cursorKey = 'cursor:' + ownerTag;
-    var cursor = (await DB.syncMetaGet(cursorKey)) || '';
-    var maxSeen = cursor;
+    var cur = parseCursor(await DB.syncMetaGet(cursorKey));
     var count = 0;
     for (var guard = 0; guard < 400; guard++) {
       var qs =
         'links?owner_id=eq.' + encodeURIComponent(uid) +
         '&select=' + REST_COLS +
-        '&order=server_updated_at.asc,id.asc&limit=50';
-      if (cursor) qs += '&server_updated_at=gt.' + encodeURIComponent(cursor);
+        '&order=server_updated_at.asc,id.asc&limit=50' +
+        compositeCursorFilter('server_updated_at', cur);
       var rows = await restFetch('GET', qs);
       if (!Array.isArray(rows) || !rows.length) break;
       for (var i = 0; i < rows.length; i++) {
         await applyServerRowToLocal(rows[i], ownerTag);
         count++;
-        if (!maxSeen || timestampMs(rows[i].server_updated_at) > timestampMs(maxSeen)) {
-          maxSeen = rows[i].server_updated_at;
-        }
       }
+      cur = cursorFromRow(rows[rows.length - 1], 'server_updated_at');
+      if (cur) await DB.syncMetaSet(cursorKey, serializeCursor(cur));
       if (rows.length < 50) break;
-      cursor = rows[rows.length - 1].server_updated_at;
-      if (maxSeen) await DB.syncMetaSet(cursorKey, maxSeen);
     }
-    if (maxSeen) await DB.syncMetaSet(cursorKey, maxSeen);
     await pullTagEvents(uid, ownerTag);
     return count;
   }
@@ -927,8 +994,7 @@
   async function pullTagEvents(uid, ownerTag) {
     var DB = global.LinkBoxDB;
     var cursorKey = 'tagCursor:' + ownerTag;
-    var cursor = (await DB.syncMetaGet(cursorKey)) || '';
-    var maxSeen = cursor;
+    var cur = parseCursor(await DB.syncMetaGet(cursorKey));
     var links = await DB.getAllStore('links');
     var domainByLink = {};
     links.forEach(function (l) {
@@ -938,8 +1004,8 @@
       var qs =
         'tag_events?owner_id=eq.' + encodeURIComponent(uid) +
         '&select=id,link_id,tag,action,created_at' +
-        '&order=created_at.asc,id.asc&limit=100';
-      if (cursor) qs += '&created_at=gt.' + encodeURIComponent(cursor);
+        '&order=created_at.asc,id.asc&limit=100' +
+        compositeCursorFilter('created_at', cur);
       var rows = await restFetch('GET', qs);
       if (!Array.isArray(rows) || !rows.length) break;
       var toPut = [];
@@ -957,14 +1023,12 @@
             createdAt: r.created_at
           });
         }
-        if (!maxSeen || timestampMs(r.created_at) > timestampMs(maxSeen)) maxSeen = r.created_at;
       }
       if (toPut.length) await DB.bulkPutStore('tag_events', toPut);
+      cur = cursorFromRow(rows[rows.length - 1], 'created_at');
+      if (cur) await DB.syncMetaSet(cursorKey, serializeCursor(cur));
       if (rows.length < 100) break;
-      cursor = rows[rows.length - 1].created_at;
-      if (maxSeen) await DB.syncMetaSet(cursorKey, maxSeen);
     }
-    if (maxSeen) await DB.syncMetaSet(cursorKey, maxSeen);
   }
 
   async function saveConflictForRemerge(ownerTag, linkId, serverRow, local, patch) {
@@ -1062,6 +1126,61 @@
     throw new SyncError('CONFLICT_PENDING', '충돌 — 다시 시도해 주세요.');
   }
 
+  function itemSeqs(item) {
+    return Array.isArray(item.seqs) ? item.seqs : [];
+  }
+
+  // 재시도해도 해결되지 않는 영구 오류인지 판단한다.
+  // 401/403/408/429·5xx·네트워크는 일시 오류로 보고 나머지 항목과 함께 백오프 후 재시도한다.
+  function isPermanentSyncError(err) {
+    if (!err) return false;
+    if (err.code === 'NETWORK' || err.code === 'AUTH_REQUIRED' || err.code === 'NO_CONFIG' || err.code === 'MERGE_REQUIRED') return false;
+    var st = Number(err.status) || 0;
+    if (st === 401 || st === 403 || st === 408 || st === 429) return false;
+    if (st >= 500) return false;
+    if (st >= 400) return true; // 400·404·409·422 등 요청 자체가 거부됨
+    var pg = String(err.pgCode || '');
+    if (/^22/.test(pg)) return true; // 데이터 예외(길이 초과·형식 오류 등 22xxx)
+    if (pg === '23502' || pg === '23503' || pg === '23505' || pg === '23514') return true; // NOT NULL·FK·UNIQUE·CHECK
+    return false;
+  }
+
+  // 영구 오류 또는 5회 실패한 항목만 conflicts(오류 보관소)로 격리하고 outbox에서 제거한다.
+  async function quarantineOutboxItem(ownerTag, item, err) {
+    var DB = global.LinkBoxDB;
+    var isLink = item.type === 'link';
+    var linkId = isLink ? item.id : (item.entry && item.entry.patch && item.entry.patch.linkId) || (item.entry && item.entry.linkId) || null;
+    var after = null;
+    var title = '';
+    if (isLink) {
+      var local = await DB.getStore('links', item.id);
+      if (local) {
+        after = linkSnapshot(local);
+        title = local.title || local.url || '';
+      }
+    } else if (item.entry) {
+      after = Object.assign({}, item.entry.patch || {});
+      title = after.tag ? '#' + after.tag : '태그 기록';
+    }
+    await saveConflict({
+      ownerTag: ownerTag,
+      kind: 'sync_error',
+      linkId: linkId,
+      title: title,
+      before: null,
+      after: after,
+      error: {
+        entity: item.type,
+        entityId: isLink ? item.id : item.entry && item.entry.id,
+        code: (err && (err.pgCode || err.code)) || '',
+        status: (err && err.status) || null,
+        message: (err && err.message) || '',
+        attempts: item.attempts || 0
+      }
+    });
+    await DB.removeManyStore('outbox', itemSeqs(item));
+  }
+
   async function flushOutbox(uid, ownerTag) {
     var DB = global.LinkBoxDB;
     var all = (await DB.getAllStore('outbox'))
@@ -1071,25 +1190,26 @@
       .sort(function (a, b) {
         return (a.seq || 0) - (b.seq || 0);
       });
-    if (!all.length) return 0;
+    if (!all.length) return { processed: 0, quarantined: 0 };
 
     var linkMap = {};
     var items = [];
     all.forEach(function (o) {
       if (o.entity === 'link') {
         if (!linkMap[o.id]) {
-          linkMap[o.id] = { type: 'link', id: o.id, seqs: [], patch: {}, isInsert: false, minSeq: o.seq || 0 };
+          linkMap[o.id] = { type: 'link', id: o.id, seqs: [], entries: [], patch: {}, isInsert: false, minSeq: o.seq || 0 };
           items.push(linkMap[o.id]);
         }
         var w = linkMap[o.id];
         w.seqs.push(o.seq);
+        w.entries.push(o);
         if (o.seq < w.minSeq) w.minSeq = o.seq;
         if (o.isInsert || (o.patch && o.patch.__insert)) w.isInsert = true;
         Object.keys(o.patch || {}).forEach(function (k) {
           if (k !== '__insert') w.patch[k] = o.patch[k];
         });
       } else {
-        items.push({ type: 'tag_event', entry: o, seqs: [o.seq], minSeq: o.seq || 0 });
+        items.push({ type: 'tag_event', entry: o, entries: [o], seqs: [o.seq], minSeq: o.seq || 0 });
       }
     });
     items.sort(function (a, b) {
@@ -1097,21 +1217,57 @@
     });
 
     var processed = 0;
+    var quarantined = 0;
     for (var start = 0; start < items.length; start += 50) {
       var batch = items.slice(start, start + 50);
       for (var i = 0; i < batch.length; i++) {
         var item = batch[i];
-        if (item.type === 'tag_event') {
-          await pushTagEvent(uid, item.entry);
-        } else {
-          await flushLinkItem(uid, ownerTag, item);
+        try {
+          if (item.type === 'tag_event') {
+            await pushTagEvent(uid, item.entry);
+          } else {
+            await flushLinkItem(uid, ownerTag, item);
+          }
+          // id 재발급으로 outbox 항목이 새 id로 옮겨졌더라도 seq는 그대로이므로 이 배치의 seq를 ack한다.
+          await DB.removeManyStore('outbox', item.seqs);
+          processed++;
+        } catch (err) {
+          // 실패한 항목의 attempts만 올린다(대기 중 다른 항목은 건드리지 않는다).
+          var freshOut = await DB.getAllStore('outbox');
+          var bySeq = {};
+          freshOut.forEach(function (o) {
+            bySeq[o.seq] = o;
+          });
+          var prevAttempts = 0;
+          item.seqs.forEach(function (sq) {
+            var row = bySeq[sq];
+            if (row && (row.attempts || 0) > prevAttempts) prevAttempts = row.attempts || 0;
+          });
+          var nextAttempts = prevAttempts + 1;
+          item.attempts = nextAttempts;
+          if (isPermanentSyncError(err) || nextAttempts >= MAX_ITEM_ATTEMPTS) {
+            // 해당 항목만 오류 보관소로 격리하고 outbox에서 제거해 뒤 항목이 계속 동기화되게 한다.
+            await quarantineOutboxItem(ownerTag, item, err);
+            quarantined++;
+            continue;
+          }
+          var stamp = new Date().toISOString();
+          var rowsToPut = [];
+          item.seqs.forEach(function (sq) {
+            var row = bySeq[sq];
+            if (row) {
+              row.attempts = nextAttempts;
+              row.lastAttemptAt = stamp;
+              rowsToPut.push(row);
+            }
+          });
+          if (rowsToPut.length) await DB.bulkPutStore('outbox', rowsToPut);
+          // 일시 오류는 이번 배치를 멈추고 백오프 후 다시 시도한다.
+          throw err;
         }
-        // id 재발급으로 outbox 항목이 새 id로 옮겨졌더라도 seq는 그대로이므로 이 배치의 seq를 ack한다.
-        await DB.removeManyStore('outbox', item.seqs);
-        processed++;
       }
     }
-    return processed;
+    return { processed: processed, quarantined: quarantined };
   }
 
   /* ------------------------------ 동기화 본체 ------------------------------ */
@@ -1158,15 +1314,13 @@
     var DB = global.LinkBoxDB;
     var friendly = friendlyError(err);
     state.lastError = friendly;
+    // attempts는 flushOutbox에서 실패한 항목에만 이미 올렸다. 여기서는 다시 올리지 않고 백오프만 정한다.
     var pending = (await DB.getAllStore('outbox')).filter(function (o) {
       return o.ownerTag === owner;
     });
     var maxAttempts = 0;
     for (var i = 0; i < pending.length; i++) {
-      pending[i].attempts = (pending[i].attempts || 0) + 1;
-      pending[i].lastAttemptAt = new Date().toISOString();
-      if (pending[i].attempts > maxAttempts) maxAttempts = pending[i].attempts;
-      await DB.putStore('outbox', pending[i]);
+      if ((pending[i].attempts || 0) > maxAttempts) maxAttempts = pending[i].attempts || 0;
     }
     var delay = Math.min(300000, 2000 * Math.pow(2, Math.max(0, maxAttempts - 1)));
     state.backoffUntil = Date.now() + delay;
@@ -1292,7 +1446,9 @@
       state.syncing = true;
       emit();
       try {
-        var flushed = await flushOutbox(uid, owner);
+        var flushedRes = await flushOutbox(uid, owner);
+        var flushed = flushedRes.processed;
+        var quarantined = flushedRes.quarantined;
         var pulled = await pull(uid, owner);
         var now = new Date().toISOString();
         await global.LinkBoxDB.syncMetaSet('lastSync:' + owner, now);
@@ -1304,8 +1460,8 @@
             state.bc.postMessage({ type: 'synced', ownerTag: owner });
           } catch (e) {}
         }
-        notifySynced({ reason: opts.reason || 'sync', flushed: flushed, pulled: pulled });
-        return { ok: true, flushed: flushed, pulled: pulled };
+        notifySynced({ reason: opts.reason || 'sync', flushed: flushed, quarantined: quarantined, pulled: pulled });
+        return { ok: true, flushed: flushed, quarantined: quarantined, pulled: pulled };
       } catch (err) {
         await handleSyncFailure(owner, err);
         throw err;
@@ -1380,7 +1536,9 @@
   }
 
   // 필드 병합 규칙: memo 더 긴 것, tags 합집합, bucket bookmark 우선, title 비어 있지 않은 더 긴 것,
-  // 어느 한쪽에든 톰스톤이 있으면 톰스톤 유지, client_updated_at 최신.
+  // 서버 행의 톰스톤은 유지. 로컬 톰스톤(deleted_at)은 서버의 살아있는 행을 덮지 않는다
+  // — 서버에 같은 링크 행이 이미 있으면 로컬 삭제 기록은 무시하고 서버 행을 살린다.
+  // (로컬 삭제 기록은 서버에 같은 행이 없어 새 행으로 올라갈 때만 그대로 반영된다.)
   function mergeCloudFields(baseRow, localFields) {
     var merged = Object.assign({}, baseRow);
     var baseMemo = String(baseRow.memo || '');
@@ -1391,7 +1549,7 @@
     var baseTitle = String(baseRow.title || '');
     var localTitle = String(localFields.title || '');
     merged.title = localTitle.length > baseTitle.length ? localTitle : baseTitle;
-    merged.deleted_at = baseRow.deleted_at || localFields.deleted_at || null;
+    merged.deleted_at = baseRow.deleted_at || null;
     merged.client_updated_at = maxIso(baseRow.client_updated_at, localFields.client_updated_at);
     if (!merged.url && localFields.url) merged.url = localFields.url;
     if (!merged.url_norm && localFields.url_norm) merged.url_norm = localFields.url_norm;
@@ -1436,7 +1594,7 @@
       byId[c.id] = c;
       if (c.url_norm) byUrl[c.url_norm] = c;
     });
-    var stats = { total: 0, merged: 0, upload: 0, reissued: 0, tombstones: 0 };
+    var stats = { total: 0, merged: 0, upload: 0, reissued: 0, tombstones: 0, tombstonesIgnored: 0 };
     var steps = [];
     (localLinks || []).forEach(function (local) {
       stats.total++;
@@ -1476,6 +1634,12 @@
           steps.push({ action: 'insert', localId: local.id, targetId: ph2.id, reissued: false });
           return;
         }
+      }
+      // 서버(또는 앞서 만든) 행이 이미 있으면 로컬 삭제 기록(톰스톤)은 무시하고 그 행을 살려 둔다.
+      if (f.deleted_at) {
+        stats.tombstonesIgnored++;
+        steps.push({ action: 'tombstone-ignored', localId: local.id, targetId: target.id, reissued: reissued });
+        return;
       }
       // 기존 행(또는 앞서 만든 새 행)에 필드 병합
       var merged = mergeCloudFields(target, f);
@@ -1548,6 +1712,7 @@
 
     var mapping = {}; // old local id -> final server id
     var done = 0;
+    var ignoredTombstones = 0;
 
     for (var i = 0; i < locals.length; i++) {
       var local = locals[i];
@@ -1569,12 +1734,20 @@
       }
 
       var finalRow = null;
+      var ignoredTombstone = false;
       if (target) {
-        finalRow = await mergeIntoExisting(uid, userTag, target, local, norm);
+        if (f.deleted_at) {
+          // 로컬 톰스톤은 서버의 살아있는 행을 삭제하지 않는다 — 로컬 삭제 기록을 무시하고 서버 행 유지.
+          ignoredTombstone = true;
+          finalRow = target;
+        } else {
+          finalRow = await mergeIntoExisting(uid, userTag, target, local, norm);
+        }
       } else {
         var newId = reissued ? generateId() : local.id;
         finalRow = await insertMergedNew(uid, userTag, local, newId, f, norm);
       }
+      if (ignoredTombstone) ignoredTombstones++;
 
       byId[finalRow.id] = finalRow;
       if (finalRow.url_norm) byUrl[finalRow.url_norm] = finalRow;
@@ -1646,7 +1819,7 @@
     await DB.syncMetaRemove('lastError:' + userTag);
     emit();
     notifySynced({ reason: 'merge', ownerTag: userTag });
-    return { ok: true, mergedFromLocal: locals.length, mapping: mapping };
+    return { ok: true, mergedFromLocal: locals.length, mapping: mapping, tombstonesIgnored: ignoredTombstones };
   }
 
   async function mergeIntoExisting(uid, userTag, target, local, norm) {
@@ -1824,7 +1997,13 @@
       mergeCloudFields: mergeCloudFields,
       simulateMerge: simulateMerge,
       sameValue: sameValue,
-      cloudFieldsFromLink: cloudFieldsFromLink
+      cloudFieldsFromLink: cloudFieldsFromLink,
+      parseCursor: parseCursor,
+      serializeCursor: serializeCursor,
+      cursorFromRow: cursorFromRow,
+      compositeCursorFilter: compositeCursorFilter,
+      isPermanentSyncError: isPermanentSyncError,
+      jwtIssuerMatches: jwtIssuerMatches
     }
   };
 })(typeof window !== 'undefined' ? window : globalThis);

@@ -66,6 +66,40 @@ test('normalizeUrl: 중복 판정 키가 같은 링크를 하나로 묶는다', 
   assert.equal(a, b);
 });
 
+test('normalizeUrl: 쿼리 파라미터 순서를 정렬해 ?a=1&b=2 == ?b=2&a=1', () => {
+  assert.equal(U.normalizeUrl('https://example.com/?a=1&b=2'), 'https://example.com/?a=1&b=2');
+  assert.equal(U.normalizeUrl('https://example.com/?b=2&a=1'), 'https://example.com/?a=1&b=2');
+  assert.equal(U.normalizeUrl('https://example.com/?b=2&a=1'), U.normalizeUrl('https://example.com/?a=1&b=2'));
+  assert.equal(U.normalizeUrl('https://example.com/?z=9&utm_source=x&a=1'), 'https://example.com/?a=1&z=9');
+});
+
+test('parseAddParam: 비인코딩 ?add= 주소의 &와 +를 끊지 않는다', () => {
+  assert.equal(U.parseAddParam('?add=https://ex.com/?a=1&b=2').value, 'https://ex.com/?a=1&b=2');
+  assert.equal(U.parseAddParam('?add=https://ex.com/?q=a+b').value, 'https://ex.com/?q=a+b');
+  assert.equal(U.parseAddParam('?add=https://example.com/?a=1&b=2&c=x+y').value, 'https://example.com/?a=1&b=2&c=x+y');
+  assert.equal(
+    U.parseAddParam('?add=https://example.com/?a=1&b=2&c=x+y&title=' + encodeURIComponent('제목')).value,
+    'https://example.com/?a=1&b=2&c=x+y',
+    '뒤에 오는 앱 파라미터(title=)부터는 주소로 보지 않는다'
+  );
+  assert.equal(U.parseAddParam('?add=https://ex.com/a&note=m&kind=bookmark').value, 'https://ex.com/a');
+});
+
+test('parseAddParam: 인코딩된 ?add= 값은 decodeURIComponent로 풀고 +를 공백으로 바꾸지 않는다', () => {
+  const enc = encodeURIComponent('https://ex.com/?a=1&b=2&q=x+y');
+  assert.equal(U.parseAddParam('?add=' + enc).value, 'https://ex.com/?a=1&b=2&q=x+y');
+  assert.equal(U.parseAddParam('?add=' + enc + '&title=t').value, 'https://ex.com/?a=1&b=2&q=x+y');
+  // 잘못된 % 시퀀스는 원문 그대로 둔다.
+  assert.equal(U.parseAddParam('?add=100%ZZ&x=1').value, '100%ZZ');
+});
+
+test('parseAddParam: add=가 없으면 found=false (share_target의 ?url=&title=&text=와 구분)', () => {
+  assert.equal(U.parseAddParam('?url=https%3A%2F%2Fex.com&title=t&text=x').found, false);
+  assert.equal(U.parseAddParam('?text=hello%20add%3Dx').found, false);
+  assert.equal(U.parseAddParam('').found, false);
+  assert.equal(U.parseAddParam('?xadd=https://ex.com').found, false);
+});
+
 test('normalizeUrl: javascript:/data:/제어문자/대소문자·개행 우회 차단', () => {
   assert.equal(U.normalizeUrl('javascript:alert(1)'), null);
   assert.equal(U.normalizeUrl('JaVaScRiPt:alert(1)'), null);
@@ -235,7 +269,7 @@ test('LWW: server_updated_at 기준, 동률은 device_id·id 사전순', () => {
   assert.equal(S.pure.lwwRemoteWins({ serverUpdatedAt: null }, { server_updated_at: '2026-12-29T01:00:00.000Z' }), true);
 });
 
-test('병합 필드 규칙: memo 긴 것·tags 합집합·bookmark 우선·title 긴 것·톰스톤 유지', () => {
+test('병합 필드 규칙: memo 긴 것·tags 합집합·bookmark 우선·title 긴 것', () => {
   const base = {
     url: 'https://example.com/a',
     url_norm: 'https://example.com/a',
@@ -251,7 +285,7 @@ test('병합 필드 규칙: memo 긴 것·tags 합집합·bookmark 우선·title
     memo: '더 긴 메모 내용입니다',
     tags: ['유튜브', '강의'],
     bucket: 'bookmark',
-    deleted_at: '2026-12-29T02:00:00.000Z',
+    deleted_at: null,
     client_updated_at: '2026-12-29T02:00:00.000Z'
   };
   const m = S.pure.mergeCloudFields(base, local);
@@ -259,14 +293,38 @@ test('병합 필드 규칙: memo 긴 것·tags 합집합·bookmark 우선·title
   assert.deepEqual(Array.from(m.tags), ['유튜브', '강의']);
   assert.equal(m.bucket, 'bookmark');
   assert.equal(m.title, '더 긴 제목입니다');
-  assert.equal(m.deleted_at, '2026-12-29T02:00:00.000Z');
+  assert.equal(m.deleted_at, null);
   assert.equal(m.client_updated_at, '2026-12-29T02:00:00.000Z');
+});
+
+test('병합: 로컬 톰스톤은 살아있는 서버 행을 삭제하지 않고, 서버 톰스톤은 유지된다', () => {
+  const base = {
+    url: 'https://example.com/a',
+    url_norm: 'https://example.com/a',
+    title: '서버 제목이 더 깁니다',
+    memo: '서버 메모',
+    tags: ['서버태그'],
+    bucket: 'temp',
+    deleted_at: null,
+    client_updated_at: '2026-12-29T01:00:00.000Z'
+  };
+  const localTombstone = {
+    title: '로컬',
+    memo: '',
+    tags: [],
+    bucket: 'temp',
+    deleted_at: '2026-12-29T02:00:00.000Z',
+    client_updated_at: '2026-12-29T02:00:00.000Z'
+  };
+  const m = S.pure.mergeCloudFields(base, localTombstone);
+  assert.equal(m.deleted_at, null, '살아있는 서버 행에 로컬 톰스톤을 씌우지 않는다');
+  assert.equal(m.title, '서버 제목이 더 깁니다');
 
   const m2 = S.pure.mergeCloudFields(
     { ...base, deleted_at: '2026-12-29T03:00:00.000Z', memo: '서버 메모가 더 길어요' },
-    { ...local, deleted_at: null, memo: '로컬' }
+    { ...localTombstone, deleted_at: null, memo: '로컬' }
   );
-  assert.equal(m2.deleted_at, '2026-12-29T03:00:00.000Z', '한쪽에 톰스톤이 있으면 유지');
+  assert.equal(m2.deleted_at, '2026-12-29T03:00:00.000Z', '서버 톰스톤은 유지');
   assert.equal(m2.memo, '서버 메모가 더 길어요');
 });
 
@@ -326,6 +384,101 @@ test('병합 미리보기: 중복 병합·새로 올림·id 재발급·톰스톤
   assert.equal(sim.stats.upload, 2); // b 새로 올림 + c id 재발급 후 새로 올림
   assert.equal(sim.stats.reissued, 1); // c: 같은 id인데 URL 다름
   assert.equal(sim.stats.tombstones, 1);
+  assert.equal(sim.stats.tombstonesIgnored, 0);
+});
+
+test('병합 미리보기: 로컬 톰스톤이 같은 URL의 살아있는 서버 행을 만나면 무시(보존)된다', () => {
+  const origin = '2026-12-29T00:00:00.000Z';
+  const locals = [
+    {
+      id: 'local-1',
+      url: 'https://example.com/live',
+      urlNorm: 'https://example.com/live',
+      title: '로컬에서 지운 링크',
+      note: '로컬 메모',
+      kind: 'temp',
+      tags: [],
+      ownerTag: 'local',
+      updatedAt: '2026-12-29T01:00:00.000Z',
+      deletedAt: '2026-12-29T01:00:00.000Z'
+    }
+  ];
+  const serverRows = [
+    {
+      id: 'server-live',
+      url: 'https://example.com/live',
+      url_norm: 'https://example.com/live',
+      title: '서버의 살아있는 링크',
+      memo: '',
+      tags: [],
+      bucket: 'temp',
+      deleted_at: null,
+      client_updated_at: origin,
+      server_updated_at: origin,
+      version: 1,
+      device_id: 'd1'
+    }
+  ];
+  const sim = S.pure.simulateMerge(locals, serverRows);
+  assert.equal(sim.stats.tombstones, 1);
+  assert.equal(sim.stats.tombstonesIgnored, 1, '로컬 삭제 기록은 서버 링크 보호를 위해 무시');
+  assert.equal(sim.stats.merged, 0);
+  assert.equal(sim.stats.upload, 0);
+  assert.equal(sim.steps[0].action, 'tombstone-ignored');
+  assert.equal(sim.steps[0].targetId, 'server-live');
+});
+
+/* ---------------------------- 동기화 커서·오류 분류·JWT iss ---------------------------- */
+test('복합 커서: (시각, id) 직렬화·파싱과 이전 단일 문자열 커서 하위호환', () => {
+  const cur = { ts: '2026-12-29T10:00:00.5+00:00', id: 'aaaaaaaa-1111-4111-8111-111111111111' };
+  const s = S.pure.serializeCursor(cur);
+  const j = (o) => JSON.stringify(o);
+  assert.equal(j(S.pure.parseCursor(s)), j(cur));
+  assert.equal(j(S.pure.parseCursor({ ts: cur.ts, id: cur.id })), j(cur));
+  assert.equal(j(S.pure.parseCursor('2026-12-29T10:00:00+00:00')), j({ ts: '2026-12-29T10:00:00+00:00', id: null }));
+  assert.equal(S.pure.parseCursor(''), null);
+  assert.equal(S.pure.parseCursor(undefined), null);
+});
+
+test('복합 커서 필터: gt ts 또는 (eq ts and id gt) / 단일 시각 커서는 기존 gt 필터', () => {
+  const cur = { ts: '2026-12-29T10:00:00.5+00:00', id: 'id-50' };
+  const f = S.pure.compositeCursorFilter('server_updated_at', cur);
+  assert.ok(f.startsWith('&or='));
+  const decoded = decodeURIComponent(f.slice(4));
+  assert.equal(
+    decoded,
+    '(server_updated_at.gt.2026-12-29T10:00:00.5+00:00,and(server_updated_at.eq.2026-12-29T10:00:00.5+00:00,id.gt.id-50))'
+  );
+  const legacy = S.pure.compositeCursorFilter('created_at', { ts: '2026-12-29T10:00:00+00:00', id: null });
+  assert.equal(legacy, '&created_at=gt.' + encodeURIComponent('2026-12-29T10:00:00+00:00'));
+  assert.equal(S.pure.compositeCursorFilter('created_at', null), '');
+});
+
+test('영구 오류 분류: 4xx(401/403/408/429 제외)·22xxx·제약 위반은 격리, 5xx·네트워크·인증은 재시도', () => {
+  const P = S.pure.isPermanentSyncError;
+  const e = (o) => Object.assign(new Error('x'), o);
+  assert.equal(P(e({ status: 400, pgCode: '23514' })), true);
+  assert.equal(P(e({ status: 409, pgCode: '23503' })), true);
+  assert.equal(P(e({ pgCode: '22001' })), true);
+  assert.equal(P(e({ pgCode: '23502' })), true);
+  assert.equal(P(e({ status: 422 })), true);
+  assert.equal(P(e({ status: 401 })), false);
+  assert.equal(P(e({ status: 403, pgCode: '42501' })), false);
+  assert.equal(P(e({ status: 408 })), false);
+  assert.equal(P(e({ status: 429 })), false);
+  assert.equal(P(e({ status: 500 })), false);
+  assert.equal(P(e({ status: 503 })), false);
+  assert.equal(P(e({ code: 'NETWORK' })), false);
+  assert.equal(P(e({ code: 'AUTH_REQUIRED' })), false);
+});
+
+test('JWT iss 검증: 설정한 프로젝트 URL의 /auth/v1 발급처와 일치해야 한다', () => {
+  const M = S.pure.jwtIssuerMatches;
+  assert.equal(M('https://abc.supabase.co/auth/v1', 'https://abc.supabase.co'), true);
+  assert.equal(M('https://abc.supabase.co/auth/v1/', 'https://abc.supabase.co/'), true);
+  assert.equal(M('https://evil.supabase.co/auth/v1', 'https://abc.supabase.co'), false);
+  assert.equal(M('', 'https://abc.supabase.co'), false);
+  assert.equal(M('https://abc.supabase.co/auth/v1', ''), false);
 });
 
 console.log(`\n${passed} passed`);
