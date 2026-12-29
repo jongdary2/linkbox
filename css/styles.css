@@ -717,3 +717,84 @@ pre.code {
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: .001ms !important; transition-duration: .001ms !important; }
 }
+
+/* ==========================================================================
+   v1.1 추가 — 태그 추천 · Supabase 동기화 · 병합 · 충돌 기록
+   ========================================================================== */
+
+.tag-rec-box {
+  margin: 8px 0 2px;
+  padding: 10px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface-2);
+}
+.tag-rec-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; }
+.tag-rec-title { font-size: .82rem; font-weight: 800; color: var(--accent-ink); }
+.tag-rec-head .link-btn { min-height: 36px; padding: 0 8px; font-size: .76rem; }
+.tag-rec-row { display: flex; flex-wrap: wrap; gap: 6px; }
+.tag-rec-row .chip-btn { padding: 0 12px; font-size: .8rem; min-height: 40px; }
+.rec-chip[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: #fff; }
+.rec-chip[aria-pressed="true"]:hover { color: #fff; }
+.tag-rec-box .hint { margin-top: 6px; }
+
+.sync-block .field { margin-top: 8px; }
+.sync-badge {
+  display: inline-block;
+  max-width: 100%;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+  font-size: .76rem; font-weight: 700;
+  line-height: 1.4;
+}
+.sync-proj, .sync-user { margin: 8px 0 4px; font-size: .88rem; color: var(--text-2); word-break: break-all; }
+.sync-warn {
+  margin: 8px 0;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: var(--amber-soft);
+  color: var(--text);
+  font-size: .83rem; font-weight: 600;
+}
+.sync-status {
+  margin: 8px 0 4px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  font-size: .8rem; color: var(--text-2);
+  word-break: break-word;
+}
+.sync-msg { margin: 8px 0 4px; padding: 8px 10px; border-radius: 10px; background: var(--accent-soft); color: var(--accent-ink); font-size: .83rem; font-weight: 700; }
+.sync-msg.error { background: var(--danger-soft); color: var(--danger); }
+.sync-config-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+.sync-subhead { margin: 14px 0 6px; font-size: .88rem; color: var(--text); }
+.conflict-list { display: flex; flex-direction: column; gap: 6px; max-height: 220px; overflow: auto; }
+.conflict-row {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  padding: 8px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface);
+}
+.conflict-info { flex: 1 1 140px; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.conflict-title { font-size: .84rem; font-weight: 700; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.conflict-time { font-size: .74rem; color: var(--muted); }
+.conflict-row .chip-btn { min-height: 38px; font-size: .78rem; padding: 0 10px; }
+
+.merge-line { margin: 0 0 8px; font-size: .92rem; font-weight: 800; color: var(--accent-ink); line-height: 1.6; }
+.merge-rules { margin: 0; padding-left: 20px; font-size: .83rem; color: var(--text-2); }
+.merge-rules li { margin: 4px 0; }
+.merge-progress {
+  margin: 10px 0 0; padding: 8px 10px; border-radius: 10px;
+  background: var(--surface); border: 1px solid var(--line);
+  font-size: .82rem; color: var(--text-2); word-break: break-word;
+}
+
+.card.flash { animation: card-flash 1.2s ease 2; }
+@keyframes card-flash {
+  0%, 100% { box-shadow: var(--shadow); }
+  50% { box-shadow: 0 0 0 3px var(--accent), var(--shadow); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .card.flash { animation: none; box-shadow: 0 0 0 3px var(--accent), var(--shadow); }
+}
