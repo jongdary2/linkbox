@@ -1,20 +1,25 @@
 /*
- * 링크박스(LinkBox) Service Worker
+ * 링크박스(LinkBox) Service Worker v1.1
  * - 앱 셸을 미리 캐시해 오프라인에서도 열린다.
  * - 같은 출처 GET 요청은 네트워크 우선(항상 최신), 실패 시 캐시로 대체.
  * - Android PWA 공유 타깃(manifest.webmanifest의 share_target)으로 열린
  *   './?title=...&text=...&url=...' 내비게이션도 index.html로 응답한다.
+ * - Supabase(다른 출처) 요청은 가로채지 않는다.
  */
-var CACHE = 'linkbox-v1.0.2';
+var CACHE = 'linkbox-v1.1.0';
 
 var ASSETS = [
   './',
   './index.html',
-  './css/styles.css?v=1.0.1',
-  './js/db.js?v=1.0.1',
-  './js/sources.js?v=1.0.1',
-  './js/samples.js?v=1.0.1',
-  './js/app.js?v=1.0.1',
+  './css/styles.css?v=1.1.0',
+  './js/theme-init.js?v=1.1.0',
+  './js/url.js?v=1.1.0',
+  './js/db.js?v=1.1.0',
+  './js/sources.js?v=1.1.0',
+  './js/samples.js?v=1.1.0',
+  './js/tag-recommender.js?v=1.1.0',
+  './js/sync.js?v=1.1.0',
+  './js/app.js?v=1.1.0',
   './manifest.webmanifest',
   './icons/icon.svg',
   './icons/icon-192.png',

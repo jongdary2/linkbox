@@ -1,13 +1,18 @@
 /*
- * 링크박스(LinkBox) v1.0 — 로컬 우선(Local-First) 링크 보관함
- * 모든 링크 데이터는 이 기기 브라우저(IndexedDB)에만 저장된다. 서버 전송 없음.
+ * 링크박스(LinkBox) v1.1 — 로컬 우선(Local-First) 링크 보관함
+ * - 기본: 모든 링크는 이 기기 브라우저(IndexedDB)에만 저장. 서버 전송 없음.
+ * - 선택: 설정에서 본인 Supabase 무료 프로젝트를 연결하면 이메일 인증 후 동기화.
+ * - 모든 동적 값은 DOM textContent / property로만 렌더링한다. (innerHTML 사용 안 함)
  */
 (function () {
   'use strict';
 
   var DB = window.LinkBoxDB;
+  var URLX = window.LinkBoxUrl;
   var SRC = window.LinkBoxSources;
   var SAMPLES = window.LinkBoxSamples;
+  var TAGS = window.LinkBoxTags;
+  var SYNC = window.LinkBoxSync;
 
   var LS_SETTINGS = 'linkbox.settings';
   var DEFAULT_SETTINGS = { theme: 'system', view: 'card', sort: 'pinned' };
@@ -29,7 +34,12 @@
     tag: null,
     stale: 'all',
     sort: 'pinned',
-    view: 'card'
+    view: 'card',
+    activeOwner: 'local',
+    syncSnap: null,
+    syncEditConfig: false,
+    tempSyncEmail: '',
+    pendingReload: false
   };
 
   var els = {};
@@ -39,12 +49,17 @@
   var lastFocus = null;
   var confirmResolve = null;
   var toastTimer = null;
+  var recSession = null;
+  var recTimer = null;
+  var lastLaunch = { key: null, at: 0 };
+  var LAST_LAUNCH_KEY = 'linkbox.lastLaunch';
 
   var SHEET_TITLES = {
     add: '링크 추가',
     edit: '링크 편집',
     settings: '설정',
-    guide: '홈 화면 · 단축어 안내'
+    guide: '홈 화면 · 단축어 안내',
+    merge: '로컬 링크 병합'
   };
 
   /* ============================ 작은 도우미 ============================ */
@@ -56,10 +71,57 @@
     return Array.prototype.slice.call((root || document).querySelectorAll(sel));
   }
 
-  function esc(s) {
-    return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
-      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+  function appendChildNodes(el, children) {
+    (children || []).forEach(function (child) {
+      if (child == null || child === false || child === true) return;
+      if (Array.isArray(child)) {
+        appendChildNodes(el, child);
+      } else if (typeof child === 'string' || typeof child === 'number') {
+        el.appendChild(document.createTextNode(String(child)));
+      } else {
+        el.appendChild(child);
+      }
     });
+  }
+
+  // 시큐어 DOM 빌더: 사용자 데이터는 textContent / property로만 넣는다.
+  function h(tag, attrs) {
+    var el = document.createElement(tag);
+    if (attrs) {
+      Object.keys(attrs).forEach(function (k) {
+        var v = attrs[k];
+        if (v == null || v === false) return;
+        if (k === 'class') el.className = v;
+        else if (k === 'text') el.textContent = String(v);
+        else if (k === 'value') el.value = v;
+        else if (k === 'checked' || k === 'selected' || k === 'disabled' || k === 'hidden' || k === 'readOnly' || k === 'multiple') el[k] = !!v;
+        else if (k === 'style' && typeof v === 'object') {
+          Object.keys(v).forEach(function (sk) {
+            el.style.setProperty(sk, v[sk]);
+          });
+        } else if (k === 'dataset' && typeof v === 'object') {
+          Object.keys(v).forEach(function (dk) {
+            el.dataset[dk] = v[dk];
+          });
+        } else if (k.slice(0, 2) === 'on' && typeof v === 'function') {
+          el.addEventListener(k.slice(2).toLowerCase(), v);
+        } else {
+          el.setAttribute(k, v === true ? '' : String(v));
+        }
+      });
+    }
+    var kids = Array.prototype.slice.call(arguments, 2);
+    appendChildNodes(el, kids);
+    return el;
+  }
+
+  function setChildren(el, kids) {
+    el.replaceChildren();
+    appendChildNodes(el, Array.isArray(kids) ? kids : [kids]);
+  }
+
+  function cloneLink(l) {
+    return Object.assign({}, l, { tags: (l.tags || []).slice() });
   }
 
   function loadSettings() {
@@ -79,38 +141,22 @@
     }
   }
 
+  /* ============================ URL·태그 도우미 ============================ */
+
   function normalizeUrl(raw) {
-    var s = String(raw == null ? '' : raw).trim();
-    if (!s) return '';
-    if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(s)) s = 'https://' + s;
-    var u;
-    try {
-      u = new URL(s);
-    } catch (e) {
-      return '';
-    }
-    if (u.protocol !== 'http:' && u.protocol !== 'https:') return '';
-    if (!u.hostname) return '';
-    if (u.hostname.indexOf('.') === -1 && u.hostname !== 'localhost') return '';
-    return u.href;
+    return URLX.normalizeUrl(raw) || '';
+  }
+
+  function cleanUrl(raw) {
+    return URLX.cleanUrl(raw) || '';
   }
 
   function urlKey(u) {
-    var norm = normalizeUrl(u) || String(u || '').trim();
-    try {
-      var x = new URL(norm);
-      var host = x.hostname.toLowerCase().replace(/^www\./, '');
-      var path = x.pathname.replace(/\/+$/, '');
-      return host + path + x.search;
-    } catch (e) {
-      return String(u || '').trim().toLowerCase();
-    }
+    return URLX.normalizeUrl(u) || String(u || '').trim().toLowerCase();
   }
 
   function extractUrlFromText(raw) {
-    var s = String(raw == null ? '' : raw).trim();
-    var m = s.match(/https?:\/\/[^\s]+/i);
-    return m ? m[0] : s;
+    return URLX.extractFirstUrl(raw) || String(raw == null ? '' : raw).trim();
   }
 
   function parseTags(str) {
@@ -119,7 +165,7 @@
     String(str || '')
       .split(/[,\n]/)
       .forEach(function (part) {
-        var t = part.trim().replace(/^#+/, '').trim().slice(0, 30);
+        var t = TAGS && TAGS.normalizeTag ? TAGS.normalizeTag(part) : part.trim().replace(/^#+/, '').trim().slice(0, 30);
         if (!t) return;
         var k = t.toLowerCase();
         if (seen[k]) return;
@@ -134,10 +180,11 @@
     var out = [];
     links.forEach(function (l) {
       (l.tags || []).forEach(function (t) {
-        var k = String(t).toLowerCase();
-        if (!seen[k]) {
+        var n = TAGS && TAGS.normalizeTag ? TAGS.normalizeTag(t) : String(t);
+        var k = String(n).toLowerCase();
+        if (k && !seen[k]) {
           seen[k] = true;
-          out.push(String(t));
+          out.push(String(n));
         }
       });
     });
@@ -190,12 +237,35 @@
     }
   }
 
-  function srcBadgeHTML(src, extraClass) {
-    return (
-      '<span class="src-badge ' + (extraClass || '') + '" style="--src-color:' + src.color + ';--src-fg:' + src.fg + '">' +
-      '<span class="src-ico" aria-hidden="true">' + esc(src.icon) + '</span>' +
-      '<span class="src-name">' + esc(src.label) + '</span></span>'
+  function srcBadge(src, extraClass) {
+    return h(
+      'span',
+      {
+        class: 'src-badge ' + (extraClass || ''),
+        style: { '--src-color': src.color, '--src-fg': src.fg }
+      },
+      h('span', { class: 'src-ico', 'aria-hidden': 'true', text: src.icon || '🔗' }),
+      h('span', { class: 'src-name', text: src.label || '일반 웹' })
     );
+  }
+
+  function cloudSame(a, b) {
+    if (Array.isArray(a) && Array.isArray(b)) {
+      if (a.length !== b.length) return false;
+      for (var i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+      return true;
+    }
+    return (a == null ? null : a) === (b == null ? null : b);
+  }
+
+  function diffCloud(prevLink, nextLink) {
+    var a = SYNC.cloudFieldsFromLink(prevLink);
+    var b = SYNC.cloudFieldsFromLink(nextLink);
+    var patch = {};
+    ['url', 'url_norm', 'title', 'memo', 'tags', 'bucket', 'deleted_at'].forEach(function (k) {
+      if (!cloudSame(a[k], b[k])) patch[k] = b[k];
+    });
+    return patch;
   }
 
   /* ============================ 테마 ============================ */
@@ -229,14 +299,9 @@
   function toast(msg, opts) {
     opts = opts || {};
     var el = els.toast;
-    el.innerHTML = '';
-    var span = document.createElement('span');
-    span.textContent = msg;
-    el.appendChild(span);
+    setChildren(el, [h('span', { text: msg })]);
     if (opts.actionLabel && typeof opts.onAction === 'function') {
-      var b = document.createElement('button');
-      b.type = 'button';
-      b.textContent = opts.actionLabel;
+      var b = h('button', { type: 'button', text: opts.actionLabel });
       b.addEventListener('click', function () {
         hideToast();
         opts.onAction();
@@ -252,7 +317,7 @@
     if (!els.toast) return;
     els.toast.classList.remove('show');
     setTimeout(function () {
-      if (els.toast && !els.toast.classList.contains('show')) els.toast.innerHTML = '';
+      if (els.toast && !els.toast.classList.contains('show')) els.toast.replaceChildren();
     }, 260);
   }
 
@@ -333,14 +398,18 @@
     }
     els.sheetTitle.textContent = SHEET_TITLES[mode] || '';
     if (mode === 'add' || mode === 'edit') {
-      els.sheetBody.innerHTML = formSheetHTML(opts);
+      var form = buildFormSheet(opts);
+      els.sheetBody.replaceChildren(form);
       bindFormSheet(mode, opts.link || null, opts);
     } else if (mode === 'settings') {
-      els.sheetBody.innerHTML = settingsSheetHTML();
+      els.sheetBody.replaceChildren(buildSettingsSheet());
       bindSettingsSheet();
     } else if (mode === 'guide') {
-      els.sheetBody.innerHTML = guideSheetHTML(opts);
+      els.sheetBody.replaceChildren(buildGuideSheet(opts));
       bindGuideSheet(opts);
+    } else if (mode === 'merge') {
+      els.sheetBody.replaceChildren(buildMergeSheet(opts));
+      bindMergeSheet(opts);
     }
     els.sheetBackdrop.hidden = false;
     document.body.classList.add('no-scroll');
@@ -357,8 +426,13 @@
     sheetMode = null;
     sheetOpts = {};
     editingId = null;
+    recSession = null;
+    if (recTimer) {
+      clearTimeout(recTimer);
+      recTimer = null;
+    }
     els.sheetBackdrop.hidden = true;
-    els.sheetBody.innerHTML = '';
+    els.sheetBody.replaceChildren();
     document.body.classList.remove('no-scroll');
     if (!fromPop && history.state && history.state.linkboxSheet) {
       history.back();
@@ -369,10 +443,17 @@
       } catch (e) {}
     }
     lastFocus = null;
+    if (state.pendingReload) {
+      state.pendingReload = false;
+      reloadActiveData().then(function () {
+        render();
+        updateChrome();
+      });
+    }
   }
 
-  function openAddSheet(prefill) {
-    showSheet('add', { prefill: prefill || {} });
+  function openAddSheet(prefill, extra) {
+    showSheet('add', Object.assign({ prefill: prefill || {} }, extra || {}));
   }
 
   function openEditSheet(link) {
@@ -380,9 +461,14 @@
     showSheet('edit', { link: link });
   }
 
+  async function openSettingsSheet() {
+    await refreshSyncSnapshot();
+    showSheet('settings');
+  }
+
   /* ============================ 링크 추가/편집 시트 ============================ */
 
-  function formSheetHTML(opts) {
+  function buildFormSheet(opts) {
     var link = opts.link || null;
     var prefill = opts.prefill || {};
     var isEdit = !!link;
@@ -393,7 +479,7 @@
     var note = isEdit ? link.note || '' : prefill.note || '';
     var kind = isEdit ? link.kind : prefill.kind === 'bookmark' ? 'bookmark' : 'temp';
     var folderId = isEdit ? link.folderId || '' : prefill.folderId || '';
-    var tags = isEdit ? (link.tags || []).join(', ') : (prefill.tags || []).join(', ');
+    var tagsStr = isEdit ? (link.tags || []).join(', ') : (prefill.tags || []).join(', ');
 
     var folders = state.folders
       .filter(function (f) {
@@ -403,92 +489,311 @@
         return a.name.localeCompare(b.name, 'ko');
       });
 
-    var host = url ? SRC.hostOf(normalizeUrl(url) || url) : '';
-    var existingTags = allTags(
-      state.links.filter(function (l) {
-        return !l.deletedAt;
-      })
-    );
-    var currentTagKeys = parseTags(tags).map(function (t) {
+    var host = url ? URLX.hostOf(url) || '' : '';
+    var activeLinks = state.links.filter(function (l) {
+      return !l.deletedAt;
+    });
+    var existingTags = allTags(activeLinks);
+    var currentTagKeys = parseTags(tagsStr).map(function (t) {
       return t.toLowerCase();
     });
     var suggestTags = existingTags.filter(function (t) {
       return currentTagKeys.indexOf(t.toLowerCase()) === -1;
+    }).slice(0, 12);
+
+    var folderSelect = h(
+      'select',
+      { class: 'input', id: 'f-folder', name: 'folder' },
+      h('option', { value: '', selected: !folderId }, '폴더 없음'),
+      folders.map(function (f) {
+        return h('option', { value: f.id, selected: f.id === folderId }, f.name);
+      }),
+      h('option', { value: '__new__' }, '＋ 새 폴더 만들기…')
+    );
+
+    var urlInput = h('input', {
+      class: 'input',
+      id: 'f-url',
+      name: 'url',
+      type: 'url',
+      inputmode: 'url',
+      autocomplete: 'off',
+      autocapitalize: 'off',
+      spellcheck: 'false',
+      placeholder: 'https://example.com/...',
+      value: url,
+      'data-autofocus': opts.fromShare || isEdit ? null : true
     });
 
-    var folderOptions =
-      '<option value="">폴더 없음</option>' +
-      folders
-        .map(function (f) {
-          return '<option value="' + esc(f.id) + '"' + (f.id === folderId ? ' selected' : '') + '>' + esc(f.name) + '</option>';
-        })
-        .join('') +
-      '<option value="__new__">＋ 새 폴더 만들기…</option>';
+    var titleInput = h('input', {
+      class: 'input',
+      id: 'f-title',
+      name: 'title',
+      type: 'text',
+      maxlength: '200',
+      placeholder: host ? host + ' 페이지' : '비워두면 도메인으로 자동 저장',
+      value: title,
+      'data-autofocus': isEdit ? true : null
+    });
 
-    var fromShare = !!opts.fromShare;
+    var noteInput = h('textarea', {
+      class: 'input',
+      id: 'f-note',
+      name: 'note',
+      rows: '2',
+      maxlength: '2000',
+      placeholder: '왜 저장했는지, 나중에 볼 포인트...'
+    }, note);
 
-    return (
-      '<form id="link-form" novalidate>' +
-      '<div class="field">' +
-      '<div class="label-row"><label for="f-url">주소 (URL)</label>' +
-      '<button type="button" class="link-btn" id="btn-paste">📋 클립보드 붙여넣기</button></div>' +
-      '<input class="input" id="f-url" name="url" type="url" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="https://example.com/..." value="' +
-      esc(url) + '"' + (fromShare || isEdit ? '' : ' data-autofocus') + '>' +
-      '<p class="hint" id="f-url-hint">주소를 넣으면 출처를 자동으로 알아냅니다.</p>' +
-      '</div>' +
+    var tagsInput = h('input', {
+      class: 'input',
+      id: 'f-tags',
+      name: 'tags',
+      type: 'text',
+      placeholder: '예: 강의, 주말',
+      value: tagsStr,
+      autocomplete: 'off'
+    });
 
-      '<div class="field">' +
-      '<label for="f-title">제목 <span class="opt">(선택)</span></label>' +
-      '<input class="input" id="f-title" name="title" type="text" maxlength="200" placeholder="' +
-      esc(host ? host + ' 페이지' : '비워두면 도메인으로 자동 저장') + '" value="' + esc(title) + '"' + (isEdit ? ' data-autofocus' : '') + '>' +
-      '<p class="hint" id="f-title-hint">비워두면 도메인(' + esc(host || 'example.com') + ')으로 저장됩니다.</p>' +
-      '</div>' +
+    var suggestRow = suggestTags.length
+      ? h(
+          'div',
+          { class: 'tag-suggest-row', id: 'tag-suggest-row' },
+          suggestTags.map(function (t) {
+            return h('button', {
+              type: 'button',
+              class: 'chip-btn',
+              'data-suggest-tag': t,
+              text: '＋ #' + t
+            });
+          })
+        )
+      : null;
 
-      '<div class="field">' +
-      '<label for="f-note">메모 <span class="opt">(선택)</span></label>' +
-      '<textarea class="input" id="f-note" name="note" rows="2" maxlength="1000" placeholder="왜 저장했는지, 나중에 볼 포인트...">' + esc(note) + '</textarea>' +
-      '</div>' +
-
-      '<div class="field">' +
-      '<span class="field-label" id="f-kind-label">저장 위치</span>' +
-      '<div class="seg" role="radiogroup" aria-labelledby="f-kind-label">' +
-      '<label><input type="radio" name="kind" value="temp"' + (kind !== 'bookmark' ? ' checked' : '') + '><span>📥 임시 보관</span></label>' +
-      '<label><input type="radio" name="kind" value="bookmark"' + (kind === 'bookmark' ? ' checked' : '') + '><span>⭐ 북마크</span></label>' +
-      '</div>' +
-      '<p class="hint">기본은 임시 보관. 나중에 버튼 한 번으로 북마크로 승격할 수 있습니다.</p>' +
-      '</div>' +
-
-      '<div class="field">' +
-      '<label for="f-folder">폴더</label>' +
-      '<select class="input" id="f-folder" name="folder">' + folderOptions + '</select>' +
-      '<input class="input" id="f-newfolder" name="newfolder" type="text" placeholder="새 폴더 이름 (예: 쇼핑)" maxlength="40" hidden>' +
-      '</div>' +
-
-      '<div class="field">' +
-      '<label for="f-tags">태그 <span class="opt">(쉼표로 구분)</span></label>' +
-      '<input class="input" id="f-tags" name="tags" type="text" placeholder="예: 강의, 주말" value="' + esc(tags) + '" autocomplete="off">' +
-      (suggestTags.length
-        ? '<div class="tag-suggest-row" id="tag-suggest-row">' +
-          suggestTags
-            .slice(0, 12)
-            .map(function (t) {
-              return '<button type="button" class="chip-btn" data-suggest-tag="' + esc(t) + '">＋ #' + esc(t) + '</button>';
-            })
-            .join('') +
-          '</div>'
-        : '') +
-      '</div>' +
-
-      (fromShare ? '<p class="share-note">🔗 공유한 링크를 불러왔습니다. <strong>저장하기</strong>를 누르면 바로 저장됩니다.</p>' : '') +
-      '<p class="form-error" id="form-error" role="alert" hidden></p>' +
-      '<div class="sheet-actions">' +
-      (isEdit
-        ? '<button type="button" class="btn danger" id="btn-delete-in-sheet">🗑 삭제</button>'
-        : '<button type="button" class="btn" id="btn-cancel">취소</button>') +
-      '<button type="submit" class="btn primary" id="btn-save"' + (fromShare ? ' data-autofocus' : '') + '>' + (isEdit ? '변경 저장' : '저장하기') + '</button>' +
-      '</div>' +
-      '</form>'
+    var recBox = h(
+      'div',
+      { class: 'tag-rec-box', id: 'tag-rec-box', hidden: true },
+      h(
+        'div',
+        { class: 'tag-rec-head' },
+        h('span', { class: 'tag-rec-title', text: '🤖 추천 태그' }),
+        h('button', { type: 'button', class: 'link-btn', id: 'btn-tag-dismiss', text: '추천 안 함' })
+      ),
+      h('div', { class: 'tag-rec-row', id: 'tag-rec-chips' }),
+      h('p', { class: 'hint', id: 'tag-rec-note', text: '클릭하면 태그에 추가돼요. 자동으로 넣지 않아요.' })
     );
+
+    var shareNote = null;
+    if (opts.fromShare) {
+      var shareText = '🔗 공유한 링크를 불러왔습니다. ';
+      if (opts.shareInfo && opts.shareInfo.count > 1) {
+        shareText = '🔗 ' + opts.shareInfo.count + '개 중 첫 번째 링크만 불러왔어요. ';
+      }
+      shareText += '저장하기를 누르면 바로 저장됩니다.';
+      shareNote = h('p', { class: 'share-note', text: shareText });
+    }
+
+    var errorEl = h('p', { class: 'form-error', id: 'form-error', role: 'alert', hidden: true });
+
+    var actions = h(
+      'div',
+      { class: 'sheet-actions' },
+      isEdit
+        ? h('button', { type: 'button', class: 'btn danger', id: 'btn-delete-in-sheet', text: '🗑 삭제' })
+        : h('button', { type: 'button', class: 'btn', id: 'btn-cancel', text: '취소' }),
+      h('button', {
+        type: 'submit',
+        class: 'btn primary',
+        id: 'btn-save',
+        text: isEdit ? '변경 저장' : '저장하기',
+        'data-autofocus': opts.fromShare ? true : null
+      })
+    );
+
+    var form = h(
+      'form',
+      { id: 'link-form', novalidate: true },
+      h(
+        'div',
+        { class: 'field' },
+        h(
+          'div',
+          { class: 'label-row' },
+          h('label', { for: 'f-url', text: '주소 (URL)' }),
+          h('button', { type: 'button', class: 'link-btn', id: 'btn-paste', text: '📋 클립보드 붙여넣기' })
+        ),
+        urlInput,
+        h('p', { class: 'hint', id: 'f-url-hint', text: '주소를 넣으면 출처를 자동으로 알아냅니다.' })
+      ),
+      h(
+        'div',
+        { class: 'field' },
+        h('label', { for: 'f-title' }, '제목 ', h('span', { class: 'opt', text: '(선택)' })),
+        titleInput,
+        h('p', {
+          class: 'hint',
+          id: 'f-title-hint',
+          text: '비워두면 도메인(' + (host || 'example.com') + ')으로 저장됩니다.'
+        })
+      ),
+      h(
+        'div',
+        { class: 'field' },
+        h('label', { for: 'f-note' }, '메모 ', h('span', { class: 'opt', text: '(선택)' })),
+        noteInput
+      ),
+      h(
+        'div',
+        { class: 'field' },
+        h('span', { class: 'field-label', id: 'f-kind-label', text: '저장 위치' }),
+        h(
+          'div',
+          { class: 'seg', role: 'radiogroup', 'aria-labelledby': 'f-kind-label' },
+          h(
+            'label',
+            null,
+            h('input', { type: 'radio', name: 'kind', value: 'temp', checked: kind !== 'bookmark' }),
+            h('span', { text: '📥 임시 보관' })
+          ),
+          h(
+            'label',
+            null,
+            h('input', { type: 'radio', name: 'kind', value: 'bookmark', checked: kind === 'bookmark' }),
+            h('span', { text: '⭐ 북마크' })
+          )
+        ),
+        h('p', { class: 'hint', text: '기본은 임시 보관. 나중에 버튼 한 번으로 북마크로 승격할 수 있습니다.' })
+      ),
+      h(
+        'div',
+        { class: 'field' },
+        h('label', { for: 'f-folder', text: '폴더' }),
+        folderSelect,
+        h('input', {
+          class: 'input',
+          id: 'f-newfolder',
+          name: 'newfolder',
+          type: 'text',
+          placeholder: '새 폴더 이름 (예: 쇼핑)',
+          maxlength: '40',
+          hidden: true
+        })
+      ),
+      h(
+        'div',
+        { class: 'field' },
+        h('label', { for: 'f-tags' }, '태그 ', h('span', { class: 'opt', text: '(쉼표로 구분)' })),
+        tagsInput,
+        recBox,
+        suggestRow
+      ),
+      shareNote,
+      errorEl,
+      actions
+    );
+
+    return form;
+  }
+
+  function buildRecChip(tag, pressed, reason) {
+    return h('button', {
+      type: 'button',
+      class: 'chip-btn rec-chip',
+      'data-rec-tag': tag,
+      'aria-pressed': pressed ? 'true' : 'false',
+      title: reason || '추천 태그',
+      text: (pressed ? '✓ #' : '＋ #') + tag
+    });
+  }
+
+  function refreshRecChips() {
+    if (!recSession || !els.sheetBody) return;
+    var box = $('#tag-rec-box', els.sheetBody);
+    if (!box) return;
+    var tagsInput = $('#f-tags', els.sheetBody);
+    var current = parseTags(tagsInput ? tagsInput.value : '').map(function (t) {
+      return t.toLowerCase();
+    });
+    var chips = $('#tag-rec-chips', els.sheetBody);
+    if (!chips) return;
+    var children = [];
+    recSession.candidates.forEach(function (cand) {
+      var pressed = current.indexOf(cand.tag.toLowerCase()) !== -1;
+      var reasons = [];
+      if (cand.reason) {
+        if (cand.reason.domain) reasons.push('도메인 규칙');
+        if (cand.reason.path) reasons.push('경로 키워드');
+        if (cand.reason.title) reasons.push('제목 키워드');
+        if (cand.reason.mine) reasons.push('내가 쓴 태그');
+        if (cand.reason.learned) reasons.push('학습 반영');
+      }
+      children.push(buildRecChip(cand.tag, pressed, reasons.length ? reasons.join(' · ') : '추천 태그'));
+    });
+    chips.replaceChildren();
+    appendChildNodes(chips, children);
+  }
+
+  async function refreshRecommendations() {
+    if (!recSession || !els.sheetBody) return;
+    if (recSession.dismissed) return;
+    var box = $('#tag-rec-box', els.sheetBody);
+    if (!box) return;
+    var urlInput = $('#f-url', els.sheetBody);
+    var titleInput = $('#f-title', els.sheetBody);
+    var tagsInput = $('#f-tags', els.sheetBody);
+    if (!urlInput || !titleInput || !tagsInput) return;
+    var urlVal = cleanUrl(extractUrlFromText(urlInput.value));
+    var titleVal = titleInput.value.trim();
+    if (!urlVal || (!URLX.hostOf(urlVal) && !titleVal)) {
+      box.hidden = true;
+      return;
+    }
+    var currentTags = parseTags(tagsInput.value);
+    var all = allTags(
+      state.links.filter(function (l) {
+        return !l.deletedAt;
+      })
+    );
+    var seq = ++recSession.seq;
+    var candidates;
+    try {
+      candidates = await TAGS.recommendAsync({
+        url: urlVal,
+        title: titleVal,
+        note: ($('#f-note', els.sheetBody) || {}).value || '',
+        currentTags: currentTags,
+        allTags: all,
+        ownerTag: state.activeOwner
+      });
+    } catch (e) {
+      candidates = [];
+    }
+    if (!recSession || seq !== recSession.seq || recSession.dismissed) return;
+    recSession.candidates = candidates || [];
+    recSession.domain = URLX.hostOf(urlVal);
+    box.hidden = !recSession.candidates.length;
+    refreshRecChips();
+  }
+
+  function scheduleRecommendations() {
+    if (!recSession || recSession.dismissed) return;
+    if (recTimer) clearTimeout(recTimer);
+    recTimer = setTimeout(function () {
+      recTimer = null;
+      refreshRecommendations();
+    }, 260);
+  }
+
+  function recordRecEvent(tag, action, linkId, urlVal) {
+    try {
+      var p = TAGS.recordEvent({
+        tag: tag,
+        action: action,
+        url: urlVal,
+        linkId: linkId || null
+      });
+      if (p && p.catch) p.catch(function () {});
+    } catch (e) {}
   }
 
   function bindFormSheet(mode, editingLink, opts) {
@@ -500,10 +805,25 @@
     var newFolderInput = $('#f-newfolder', body);
     var tagsInput = $('#f-tags', body);
     var errEl = $('#form-error', body);
+    var recBox = $('#tag-rec-box', body);
+
+    recSession = {
+      candidates: [],
+      accepted: {},
+      rejected: {},
+      dismissed: false,
+      initialTags: {},
+      domain: '',
+      seq: 0,
+      linkId: editingLink ? editingLink.id : null
+    };
+    parseTags(tagsInput.value).forEach(function (t) {
+      recSession.initialTags[t.toLowerCase()] = true;
+    });
 
     function updateUrlInfo() {
-      var norm = normalizeUrl(urlInput.value) || urlInput.value.trim();
-      var host = norm ? SRC.hostOf(norm) : '';
+      var norm = cleanUrl(extractUrlFromText(urlInput.value)) || urlInput.value.trim();
+      var host = norm ? URLX.hostOf(norm) : '';
       titleInput.placeholder = host ? host + ' 페이지' : '비워두면 도메인으로 자동 저장';
       var hint = $('#f-title-hint', body);
       if (hint) hint.textContent = '비워두면 도메인(' + (host || 'example.com') + ')으로 저장됩니다.';
@@ -511,23 +831,37 @@
       if (urlHint) {
         if (host) {
           var src = SRC.detectSource(norm);
-          urlHint.innerHTML = '출처: ' + srcBadgeHTML(src, 'inline');
+          urlHint.replaceChildren(document.createTextNode('출처: '), srcBadge(src, 'inline'));
         } else {
           urlHint.textContent = '주소를 넣으면 출처를 자동으로 알아냅니다.';
         }
       }
     }
     updateUrlInfo();
+    scheduleRecommendations();
 
-    urlInput.addEventListener('input', updateUrlInfo);
+    urlInput.addEventListener('input', function () {
+      updateUrlInfo();
+      scheduleRecommendations();
+    });
     urlInput.addEventListener('blur', function () {
-      var n = normalizeUrl(urlInput.value);
+      var n = cleanUrl(extractUrlFromText(urlInput.value));
       if (n) urlInput.value = n;
       updateUrlInfo();
+      scheduleRecommendations();
     });
+    titleInput.addEventListener('input', scheduleRecommendations);
+    noteInputMaybe();
+    function noteInputMaybe() {
+      var noteInput = $('#f-note', body);
+      if (noteInput) noteInput.addEventListener('input', scheduleRecommendations);
+    }
 
     $('#btn-paste', body).addEventListener('click', function () {
-      pasteFromClipboard(urlInput, updateUrlInfo);
+      pasteFromClipboard(urlInput, function () {
+        updateUrlInfo();
+        scheduleRecommendations();
+      });
     });
 
     folderSelect.addEventListener('change', function () {
@@ -556,6 +890,61 @@
         }
         tagsInput.value = cur.join(', ');
         b.remove();
+        refreshRecChips();
+      });
+    }
+
+    if (recBox) {
+      recBox.addEventListener('click', function (e) {
+        var b = e.target.closest('[data-rec-tag]');
+        if (!b) {
+          if (e.target.closest('#btn-tag-dismiss')) {
+            if (!recSession || recSession.dismissed) return;
+            recSession.dismissed = true;
+            var curSet = {};
+            parseTags(tagsInput.value).forEach(function (t) {
+              curSet[t.toLowerCase()] = true;
+            });
+            var urlVal = cleanUrl(extractUrlFromText(urlInput.value)) || urlInput.value;
+            recSession.candidates.forEach(function (cand) {
+              if (!curSet[cand.tag.toLowerCase()] && !recSession.initialTags[cand.tag.toLowerCase()]) {
+                recordRecEvent(cand.tag, 'dismissed', recSession.linkId, urlVal);
+              }
+            });
+            recBox.hidden = true;
+          }
+          return;
+        }
+        var tag = b.getAttribute('data-rec-tag');
+        var cur = parseTags(tagsInput.value);
+        var exists = cur.some(function (x) {
+          return x.toLowerCase() === tag.toLowerCase();
+        });
+        var urlVal2 = cleanUrl(extractUrlFromText(urlInput.value)) || urlInput.value;
+        if (exists) {
+          if (recSession && recSession.initialTags[tag.toLowerCase()] && !recSession.accepted[tag.toLowerCase()]) {
+            // 원래 있던 태그는 추천 토글로 지우지 않는다(사용자가 직접 지우도록 둔다).
+            return;
+          }
+          cur = cur.filter(function (x) {
+            return x.toLowerCase() !== tag.toLowerCase();
+          });
+          tagsInput.value = cur.join(', ');
+          if (recSession) {
+            recSession.rejected[tag.toLowerCase()] = true;
+            delete recSession.accepted[tag.toLowerCase()];
+          }
+          recordRecEvent(tag, 'rejected', recSession ? recSession.linkId : null, urlVal2);
+        } else {
+          cur.push(tag);
+          tagsInput.value = cur.join(', ');
+          if (recSession) {
+            recSession.accepted[tag.toLowerCase()] = true;
+            delete recSession.rejected[tag.toLowerCase()];
+          }
+          recordRecEvent(tag, 'accepted', recSession ? recSession.linkId : null, urlVal2);
+        }
+        refreshRecChips();
       });
     }
 
@@ -589,6 +978,18 @@
     }
   }
 
+  function recordManualTags(finalTags, rec, urlVal, linkId) {
+    if (!rec) return;
+    var initial = rec.initialTags || {};
+    var accepted = rec.accepted || {};
+    var rejected = rec.rejected || {};
+    finalTags.forEach(function (t) {
+      var k = t.toLowerCase();
+      if (initial[k] || accepted[k] || rejected[k]) return;
+      recordRecEvent(t, 'manual', linkId, urlVal);
+    });
+  }
+
   async function handleFormSave(mode, editingLink, form, errEl) {
     errEl.hidden = true;
     var body = els.sheetBody;
@@ -598,14 +999,15 @@
       showFormError(errEl, '주소(URL)를 입력해 주세요.', urlInput);
       return;
     }
-    var url = normalizeUrl(extractUrlFromText(rawUrl));
-    if (!url) {
-      showFormError(errEl, 'https://로 시작하는 올바른 주소를 입력해 주세요.', urlInput);
+    var url = cleanUrl(extractUrlFromText(rawUrl));
+    var norm = url ? normalizeUrl(url) : '';
+    if (!url || !norm) {
+      showFormError(errEl, 'http(s) 주소만 저장할 수 있어요.', urlInput);
       return;
     }
-    var host = SRC.hostOf(url);
-    var title = $('#f-title', body).value.trim() || host || '제목 없는 링크';
-    var note = $('#f-note', body).value.trim();
+    var host = URLX.hostOf(url);
+    var title = $('#f-title', body).value.trim().slice(0, 200) || host || '제목 없는 링크';
+    var note = $('#f-note', body).value.trim().slice(0, 2000);
     var checkedKind = form.querySelector('input[name="kind"]:checked');
     var kind = checkedKind && checkedKind.value === 'bookmark' ? 'bookmark' : 'temp';
 
@@ -625,10 +1027,13 @@
     var tags = parseTags($('#f-tags', body).value);
     var now = new Date().toISOString();
     var source = SRC.detectSource(url).key;
+    var rec = recSession;
 
     if (mode === 'edit' && editingLink) {
-      Object.assign(editingLink, {
+      var prev = cloneLink(editingLink);
+      var updated = Object.assign({}, editingLink, {
         url: url,
+        urlNorm: norm,
         title: title,
         note: note,
         kind: kind,
@@ -636,9 +1041,13 @@
         tags: tags,
         source: source,
         updatedAt: now,
-        syncState: 'local'
+        syncState: 'local',
+        ownerTag: state.activeOwner
       });
-      await DB.putLink(editingLink);
+      var patch = diffCloud(prev, updated);
+      Object.assign(editingLink, updated);
+      await SYNC.commitLinkPatch(editingLink, patch, {});
+      recordManualTags(tags, rec, url, editingLink.id);
       hideSheet();
       render();
       toast('수정했습니다');
@@ -646,7 +1055,7 @@
     }
 
     var dup = state.links.find(function (l) {
-      return !l.deletedAt && urlKey(l.url) === urlKey(url);
+      return !l.deletedAt && urlKey(l.url) === norm;
     });
     if (dup) {
       var merge = await confirmDialog({
@@ -657,8 +1066,13 @@
         cancelText: '새로 추가'
       });
       if (merge) {
+        var prevDup = cloneLink(dup);
         mergeInto(dup, { note: note, tags: tags, kind: kind, folderId: folderId, source: source });
-        await touch(dup);
+        dup.updatedAt = now;
+        dup.syncState = 'local';
+        var patchDup = diffCloud(prevDup, dup);
+        await SYNC.commitLinkPatch(dup, patchDup, {});
+        recordManualTags(tags, rec, url, dup.id);
         hideSheet();
         resetListFilters();
         state.tab = state.tab === 'all' ? 'all' : dup.kind;
@@ -668,9 +1082,11 @@
       }
     }
 
-    var rec = {
-      id: DB.uuid(),
+    var recId = DB.uuid();
+    var recLink = {
+      id: recId,
       url: url,
+      urlNorm: norm,
       title: title,
       note: note,
       kind: kind,
@@ -682,10 +1098,15 @@
       createdAt: now,
       updatedAt: now,
       deletedAt: null,
-      syncState: 'local'
+      syncState: 'local',
+      ownerTag: state.activeOwner,
+      version: null,
+      serverUpdatedAt: null,
+      deviceId: null
     };
-    await DB.putLink(rec);
-    state.links.push(rec);
+    await SYNC.commitLinkPatch(recLink, {}, { isInsert: true });
+    state.links.push(recLink);
+    recordManualTags(tags, rec, url, recLink.id);
     hideSheet();
     resetListFilters();
     state.tab = state.tab === 'all' ? 'all' : kind;
@@ -714,8 +1135,8 @@
             } catch (e) {}
             return;
           }
-          var m = text.trim().match(/https?:\/\/[^\s]+/i);
-          urlInput.value = m ? m[0] : text.trim();
+          var m = URLX.extractFirstUrl(text);
+          urlInput.value = m || text.trim();
           if (after) after();
           toast('클립보드에서 붙여넣었습니다');
         },
@@ -734,7 +1155,8 @@
       createdAt: now,
       updatedAt: now,
       deletedAt: null,
-      syncState: 'local'
+      syncState: 'local',
+      ownerTag: state.activeOwner
     };
     await DB.putFolder(f);
     state.folders.push(f);
@@ -774,31 +1196,423 @@
     else if (!target.source) target.source = add.source || 'web';
   }
 
-  async function touch(link) {
+  async function touch(link, cloudPatch, opts) {
+    opts = opts || {};
     link.updatedAt = new Date().toISOString();
     link.syncState = 'local';
-    await DB.putLink(link);
+    link.ownerTag = link.ownerTag || state.activeOwner;
+    if (!cloudPatch && opts.before) cloudPatch = diffCloud(opts.before, link);
+    if (cloudPatch && Object.keys(cloudPatch).length) {
+      await SYNC.commitLinkPatch(link, cloudPatch, opts);
+    } else {
+      await DB.putLink(link);
+    }
   }
 
   async function deleteLinkWithUndo(link) {
     link.deletedAt = new Date().toISOString();
-    await touch(link);
+    await touch(link, { deleted_at: link.deletedAt });
     render();
     toast('삭제했습니다', {
       actionLabel: '실행 취소',
       duration: 6000,
       onAction: async function () {
         link.deletedAt = null;
-        await touch(link);
+        await touch(link, { deleted_at: null });
         render();
         toast('되돌렸습니다');
       }
     });
   }
 
+  /* ============================ 동기화 상태·DOM ============================ */
+
+  async function refreshSyncSnapshot() {
+    try {
+      state.syncSnap = await SYNC.getSnapshot();
+    } catch (e) {
+      state.syncSnap = state.syncSnap || {
+        configured: false,
+        signedIn: false,
+        ownerTag: state.activeOwner,
+        pendingCount: 0,
+        conflicts: []
+      };
+    }
+    return state.syncSnap;
+  }
+
+  function syncStatusText(s) {
+    if (!s) return '';
+    if (s.syncing) return '🔄 동기화 중…';
+    var parts = [];
+    if (s.pendingCount) parts.push('대기 중 변경 ' + s.pendingCount + '건');
+    if (s.maxAttempts >= 5) parts.push('자동 재시도 5회 이상 실패 — "지금 동기화"를 눌러 다시 시도해 주세요');
+    if (s.lastError) parts.push('최근 오류: ' + s.lastError);
+    if (s.lastSync) parts.push('마지막 동기화: ' + fmtDate(s.lastSync));
+    if (!parts.length) parts.push('아직 동기화 기록이 없습니다.');
+    return parts.join(' · ');
+  }
+
+  function updateSyncStatusDom() {
+    if (sheetMode !== 'settings') return;
+    var el = $('#sync-status', els.sheetBody);
+    if (el) el.textContent = syncStatusText(state.syncSnap);
+  }
+
+  function updateChrome() {
+    if (!els.privacyNote) return;
+    var s = state.syncSnap;
+    var synced = s && s.configured && s.signedIn && state.activeOwner === 'user:' + s.uid;
+    els.privacyNote.replaceChildren(
+      document.createTextNode(
+        synced
+          ? '☁️ Supabase 동기화 켜짐 — 내 계정에만 저장(RLS) · '
+          : '🔒 기본은 이 기기 브라우저 안에만 저장 · Supabase 동기화는 설정에서 선택 · '
+      ),
+      h('strong', { text: synced ? '내 계정 외에는 볼 수 없어요' : '서버 전송 없음' })
+    );
+  }
+
+  async function reloadActiveData() {
+    await DB.init();
+    var loaded = await Promise.all([DB.getAllLinks(), DB.getAllFolders()]);
+    var owner = await DB.syncMetaGet('activeOwnerTag');
+    state.activeOwner = owner || state.activeOwner || 'local';
+    state.links = (loaded[0] || []).filter(function (l) {
+      return (l.ownerTag || 'local') === state.activeOwner;
+    });
+    state.folders = (loaded[1] || []).filter(function (f) {
+      return (f.ownerTag || 'local') === state.activeOwner;
+    });
+  }
+
+  function maybeReloadAfterSync() {
+    if (sheetMode === 'add' || sheetMode === 'edit' || sheetMode === 'merge') {
+      state.pendingReload = true;
+      return Promise.resolve();
+    }
+    return reloadActiveData().then(function () {
+      render();
+      updateChrome();
+    });
+  }
+
+  async function runSync(opts) {
+    opts = opts || {};
+    try {
+      if (opts.ping) {
+        try {
+          await SYNC.ping();
+        } catch (e) {}
+      }
+      var res = await SYNC.syncNow(opts);
+      if (res && res.ok) {
+        await maybeReloadAfterSync();
+        if (opts.manual) toast('🔄 동기화를 마쳤어요');
+      } else if (res && res.skipped === 'offline') {
+        if (opts.manual) toast('오프라인 상태예요. 온라인이 되면 자동으로 다시 시도합니다.');
+      }
+    } catch (e) {
+      if (opts.manual) toast(SYNC.friendlyError(e), { duration: 6000 });
+    } finally {
+      await refreshSyncSnapshot();
+      updateSyncStatusDom();
+      updateChrome();
+    }
+  }
+
+  async function autoSync(reason) {
+    var s = state.syncSnap;
+    if (!s || !s.configured || !s.signedIn) return;
+    if (state.activeOwner !== 'user:' + s.uid) return;
+    var res = await SYNC.autoTrigger(reason);
+    if (res && res.ok) {
+      await maybeReloadAfterSync();
+    }
+    await refreshSyncSnapshot();
+    updateSyncStatusDom();
+    updateChrome();
+  }
+
+  async function handleSignedInFlow() {
+    var sess = await SYNC.getSession();
+    if (!sess) {
+      await refreshSyncSnapshot();
+      updateChrome();
+      return;
+    }
+    var uid = sess.user.id;
+    var userTag = 'user:' + uid;
+    await refreshSyncSnapshot();
+    updateChrome();
+    if (state.activeOwner === 'local') {
+      var ms = await SYNC.getMergeState();
+      if (ms === 'merging') {
+        try {
+          var p2 = await SYNC.previewMerge(uid);
+          showSheet('merge', { preview: p2, resuming: true });
+        } catch (e) {
+          toast('병합 미리보기를 불러오지 못했어요: ' + SYNC.friendlyError(e), { duration: 6500 });
+        }
+        return;
+      }
+      var preview;
+      try {
+        preview = await SYNC.previewMerge(uid);
+      } catch (e) {
+        toast('병합 미리보기를 불러오지 못했어요: ' + SYNC.friendlyError(e), { duration: 6500 });
+        return;
+      }
+      if (preview.total === 0) {
+        try {
+          await SYNC.performMerge(uid);
+          state.activeOwner = userTag;
+          await reloadActiveData();
+          render();
+          await refreshSyncSnapshot();
+          await runSync({ reason: 'merge' });
+        } catch (e) {
+          toast(SYNC.friendlyError(e), { duration: 6500 });
+        }
+        return;
+      }
+      showSheet('merge', { preview: preview, resuming: false });
+      return;
+    }
+    if (state.activeOwner === userTag) {
+      await runSync({ reason: 'open', ping: true });
+      return;
+    }
+    if (String(state.activeOwner).indexOf('user:') === 0) {
+      var ok = await confirmDialog({
+        title: '다른 계정의 로컬 데이터',
+        message: '이 기기에는 다른 계정의 로컬 데이터가 남아 있어요.\n계정이 섞이지 않도록 이전 로컬 데이터를 삭제하고 새 계정으로 시작할까요?',
+        okText: '이전 데이터 삭제',
+        cancelText: '취소(로그아웃)',
+        danger: true
+      });
+      if (ok) {
+        await SYNC.wipeLocalOwner(state.activeOwner);
+        await SYNC.setActiveOwnerTag(userTag);
+        state.activeOwner = userTag;
+        await reloadActiveData();
+        render();
+        await refreshSyncSnapshot();
+        await runSync({ reason: 'login' });
+      } else {
+        await SYNC.signOut();
+        await refreshSyncSnapshot();
+        updateChrome();
+        toast('로그인을 취소했습니다');
+      }
+    }
+  }
+
   /* ============================ 설정 시트 ============================ */
 
-  function settingsSheetHTML() {
+  function syncMsg(text, isError) {
+    if (!els.sheetBody) return;
+    var el = $('#sync-msg', els.sheetBody);
+    if (!el) return;
+    el.textContent = text || '';
+    el.hidden = !text;
+    el.classList.toggle('error', !!isError);
+  }
+
+  function buildSyncBlock() {
+    var s = state.syncSnap || { configured: false, signedIn: false, conflicts: [] };
+    var kids = [];
+    kids.push(h('h3', { text: '☁️ 선택적 클라우드 동기화 (Supabase 무료)' }));
+    kids.push(h('span', { class: 'sync-badge', text: '동기화: Supabase 무료 프로젝트 · 1주 저활동 시 일시중지 가능' }));
+
+    if (!s.configured || state.syncEditConfig) {
+      kids.push(
+        h('p', {
+          class: 'hint',
+          text: '비워 두면 지금처럼 이 기기 브라우저에만 저장합니다. 동기화는 선택 사항이에요.'
+        })
+      );
+      kids.push(
+        h(
+          'div',
+          { class: 'field field-tight' },
+          h('label', { for: 'sync-url', text: 'Supabase Project URL' }),
+          h('input', {
+            class: 'input',
+            id: 'sync-url',
+            type: 'url',
+            inputmode: 'url',
+            autocomplete: 'off',
+            autocapitalize: 'off',
+            spellcheck: 'false',
+            placeholder: 'https://<프로젝트ref>.supabase.co',
+            value: s.projectUrl || ''
+          })
+        )
+      );
+      kids.push(
+        h(
+          'div',
+          { class: 'field field-tight' },
+          h('label', { for: 'sync-key', text: 'Publishable (Anon) 공개 키' }),
+          h('input', {
+            class: 'input',
+            id: 'sync-key',
+            type: 'password',
+            autocomplete: 'off',
+            autocapitalize: 'off',
+            spellcheck: 'false',
+            placeholder: 'sb_publishable_... 또는 anon 공개 키'
+          })
+        )
+      );
+      kids.push(h('button', { type: 'button', class: 'btn primary', id: 'btn-sync-connect', text: '☁️ 연결 설정 저장' }));
+      if (state.syncEditConfig && s.configured) {
+        kids.push(h('button', { type: 'button', class: 'btn', id: 'btn-sync-cancel-edit', text: '변경 취소' }));
+      }
+      kids.push(
+        h('p', {
+          class: 'hint',
+          text: 'Supabase Settings → API의 Project URL과 Publishable(Anon) 공개 키만 넣으세요. anon/publishable 키는 공개되어도 RLS가 켜져 있으면 안전하지만, service_role·secret 키는 절대 넣지 마세요. 입력한 값은 이 브라우저에만 저장됩니다.'
+        })
+      );
+    } else {
+      kids.push(
+        h('p', { class: 'sync-proj' }, h('strong', { text: '프로젝트: ' }), s.projectHost || s.projectUrl)
+      );
+      if (s.signedIn) {
+        var ownerLabel = state.activeOwner === 'user:' + s.uid ? '이 계정으로 동기화 중' : state.activeOwner === 'local' ? '로컬 링크 병합 대기' : '이전 로컬 데이터 보관 중';
+        kids.push(
+          h('p', { class: 'sync-user' }, h('strong', { text: '로그인: ' }), s.email || '(이메일 없음)', ' · ', ownerLabel)
+        );
+        if (s.mergePending || state.activeOwner === 'local') {
+          kids.push(
+            h('div', {
+              class: 'sync-warn',
+              text: '로컬 링크가 아직 계정으로 병합되지 않았어요. 미리보기를 확인한 뒤 병합해 주세요.'
+            })
+          );
+          kids.push(h('button', { type: 'button', class: 'btn primary', id: 'btn-sync-merge', text: '🔀 로컬 링크 병합 미리보기' }));
+        }
+        kids.push(h('p', { class: 'sync-status', id: 'sync-status', text: syncStatusText(s) }));
+        kids.push(h('button', { type: 'button', class: 'btn primary', id: 'btn-sync-now', text: '🔄 지금 동기화' }));
+        kids.push(h('button', { type: 'button', class: 'btn', id: 'btn-sync-logout', text: '🚪 로그아웃 (이 기기 데이터 유지)' }));
+        kids.push(h('button', { type: 'button', class: 'btn danger', id: 'btn-sync-logout-delete', text: '🗑️ 이 기기 데이터 삭제 후 로그아웃' }));
+        kids.push(h('h4', { class: 'sync-subhead', text: '충돌 기록 (' + (s.conflicts || []).length + ') · 7일 · 최대 50건' }));
+        if (!s.conflicts || !s.conflicts.length) {
+          kids.push(h('p', { class: 'hint', text: '충돌 기록이 없습니다.' }));
+        } else {
+          kids.push(
+            h(
+              'div',
+              { class: 'conflict-list' },
+              s.conflicts.map(function (c) {
+                var title = (c.before && c.before.title) || (c.after && c.after.title) || c.linkId || '링크';
+                return h(
+                  'div',
+                  { class: 'conflict-row' },
+                  h('div', { class: 'conflict-info' }, h('span', { class: 'conflict-title', text: title }), h('span', { class: 'conflict-time', text: fmtDate(c.createdAt) })),
+                  h('button', { type: 'button', class: 'chip-btn', 'data-revert-conflict': c.id, text: '이전 값으로 되돌리기' })
+                );
+              })
+            )
+          );
+        }
+      } else {
+        if (String(state.activeOwner).indexOf('user:') === 0) {
+          kids.push(
+            h('div', {
+              class: 'sync-warn',
+              text: '이 기기에는 이전에 로그인한 계정의 로컬 데이터가 보관되어 있어요. 같은 계정으로 다시 로그인하면 동기화가 재개되고, 다른 계정으로 로그인하면 섞이지 않도록 삭제 여부를 먼저 묻습니다.'
+            })
+          );
+        }
+        kids.push(
+          h('p', {
+            class: 'hint',
+            text: '로그인하면 이 계정의 링크를 다른 기기와 동기화할 수 있어요. 로그인 전에는 지금처럼 로컬로만 저장됩니다.'
+          })
+        );
+        kids.push(
+          h(
+            'div',
+            { class: 'field field-tight' },
+            h('label', { for: 'sync-email', text: '이메일' }),
+            h('input', {
+              class: 'input',
+              id: 'sync-email',
+              type: 'email',
+              inputmode: 'email',
+              autocomplete: 'email',
+              placeholder: 'you@example.com',
+              value: state.tempSyncEmail || ''
+            })
+          )
+        );
+        kids.push(h('button', { type: 'button', class: 'btn primary', id: 'btn-sync-send-otp', text: '📧 6자리 인증 코드 받기' }));
+        kids.push(h('button', { type: 'button', class: 'btn', id: 'btn-sync-magic', text: '🔗 매직링크 보내기 (보조)' }));
+        kids.push(
+          h(
+            'div',
+            { class: 'field field-tight' },
+            h('label', { for: 'sync-otp', text: '메일로 받은 인증 코드 (6자리)' }),
+            h('input', {
+              class: 'input',
+              id: 'sync-otp',
+              type: 'text',
+              inputmode: 'numeric',
+              maxlength: '10',
+              autocomplete: 'one-time-code',
+              placeholder: '123456'
+            })
+          )
+        );
+        kids.push(h('button', { type: 'button', class: 'btn primary', id: 'btn-sync-verify', text: '✅ 로그인' }));
+        kids.push(
+          h('p', {
+            class: 'hint',
+            text: '6자리 코드를 앱 안에 입력하면 iOS Safari와 홈 화면 앱의 저장소가 달라도 로그인돼요. 매직링크는 Safari로 열릴 수 있어 보조 수단으로 두었어요. Supabase Auth → Email Templates의 Magic Link에 {{ .Token }}을 넣어야 6자리 코드가 메일로 와요. 무료 Auth 메일 발송 한도가 있어 가입이 몰리면 메일이 지연될 수 있어요.'
+          })
+        );
+        kids.push(
+          h('p', {
+            class: 'hint',
+            text: '매직링크를 쓰려면 Supabase Auth → URL Configuration의 Redirect URLs에 https://jongdary2.github.io/linkbox/ 와 로컬 개발 주소만 등록하세요(와일드카드 금지).'
+          })
+        );
+      }
+      if (s.signedIn) {
+        kids.push(h('p', { class: 'hint', text: '로그아웃 시 이 기기의 로컬 데이터를 유지하거나 삭제할 수 있어요. 클라우드의 링크는 로그아웃으로 지워지지 않아요.' }));
+      }
+      kids.push(
+        h(
+          'div',
+          { class: 'sync-config-actions' },
+          h('button', { type: 'button', class: 'link-btn', id: 'btn-sync-edit', text: '연결 정보 바꾸기' }),
+          h('button', { type: 'button', class: 'link-btn', id: 'btn-sync-clear', text: '연결 해제' })
+        )
+      );
+    }
+
+    kids.push(h('p', { class: 'sync-msg', id: 'sync-msg', role: 'status', hidden: true }));
+    kids.push(
+      h('p', {
+        class: 'hint',
+        text: '무료 프로젝트는 1주일 동안 DB 활동이 적으면 Supabase가 자동 일시중지해요. 경고 메일을 받으면 대시보드에서 프로젝트를 열거나 앱을 한 번 실행해 주세요. 일시중지돼도 1년 안에 대시보드의 Resume으로 그대로 되돌릴 수 있어요. 앱을 열 때 보내는 활동 ping(select 1행)은 일시중지를 낮추는 시도일 뿐 보장되지 않아요.'
+      })
+    );
+    kids.push(
+      h('p', {
+        class: 'hint',
+        text: 'iOS에서는 Safari와 홈 화면 앱의 저장소가 서로 달라요. 홈 화면 앱에서도 같은 계정으로 한 번 로그인해 주세요. 로그인하면 두 곳의 링크가 동기화로 합쳐져요.'
+      })
+    );
+    return h('div', { class: 'set-block sync-block' }, kids);
+  }
+
+  function buildSettingsSheet() {
+    var s = state.syncSnap;
     var activeLinks = state.links.filter(function (l) {
       return !l.deletedAt;
     });
@@ -809,77 +1623,316 @@
       .sort(function (a, b) {
         return a.name.localeCompare(b.name, 'ko');
       });
+    var synced = s && s.configured && s.signedIn && state.activeOwner === 'user:' + s.uid;
 
     var folderRows = activeFolders.length
-      ? '<div class="folder-list">' +
-        activeFolders
-          .map(function (f) {
+      ? h(
+          'div',
+          { class: 'folder-list' },
+          activeFolders.map(function (f) {
             var n = activeLinks.filter(function (l) {
               return l.folderId === f.id;
             }).length;
-            return (
-              '<div class="folder-row"><span class="folder-name">📁 ' + esc(f.name) + '</span>' +
-              '<span class="folder-count">' + n + '건</span>' +
-              '<button type="button" class="icon-btn" data-del-folder="' + esc(f.id) + '" aria-label="' + esc(f.name) + ' 폴더 삭제" title="폴더 삭제">🗑️</button></div>'
+            return h(
+              'div',
+              { class: 'folder-row' },
+              h('span', { class: 'folder-name', text: '📁 ' + f.name }),
+              h('span', { class: 'folder-count', text: n + '건' }),
+              h('button', {
+                type: 'button',
+                class: 'icon-btn',
+                'data-del-folder': f.id,
+                'aria-label': f.name + ' 폴더 삭제',
+                title: '폴더 삭제',
+                text: '🗑️'
+              })
             );
           })
-          .join('') +
-        '</div>'
-      : '<p class="hint">아직 폴더가 없습니다. 위에서 새 폴더를 추가하거나 링크를 저장할 때 만들 수 있습니다.</p>';
+        )
+      : h('p', { class: 'hint', text: '아직 폴더가 없습니다. 위에서 새 폴더를 추가하거나 링크를 저장할 때 만들 수 있습니다.' });
 
-    return (
-      '<div class="set-block privacy-banner">' +
-      '<strong>🔒 모든 링크는 이 기기 브라우저 안에만 저장됩니다.</strong>' +
-      '<p class="hint">서버로 보내지 않으며, 이 사이트는 어떤 링크를 저장했는지도 알 수 없습니다. 브라우저 데이터를 지우면 링크도 함께 사라지니 가끔 JSON 백업을 받아 두세요.</p>' +
-      '<p class="hint">저장 방식: ' + (DB.mode() === 'indexeddb' ? 'IndexedDB' : 'localStorage (대체 저장소)') + ' · 링크 ' + activeLinks.length + '건 · 폴더 ' + activeFolders.length + '개</p>' +
-      '</div>' +
+    var privacyBanner;
+    if (synced) {
+      privacyBanner = h(
+        'div',
+        { class: 'set-block privacy-banner' },
+        h('strong', { text: '☁️ Supabase 동기화 켜짐 — 내 계정에만 저장(RLS)' }),
+        h('p', { class: 'hint', text: '링크는 내 Supabase 프로젝트의 내 계정 행에만 저장되며 RLS로 본인만 접근할 수 있어요. 비로그인 로컬 모드로 돌아가려면 로그아웃하고 연결을 해제하세요.' }),
+        h('p', {
+          class: 'hint',
+          text: '저장 방식: ' + (DB.mode() === 'indexeddb' ? 'IndexedDB' : 'localStorage (대체 저장소)') + ' · 링크 ' + activeLinks.length + '건 · 폴더 ' + activeFolders.length + '개'
+        })
+      );
+    } else {
+      privacyBanner = h(
+        'div',
+        { class: 'set-block privacy-banner' },
+        h('strong', { text: '🔒 모든 링크는 이 기기 브라우저 안에만 저장됩니다.' }),
+        h('p', { class: 'hint', text: '서버로 보내지 않으며, 이 사이트는 어떤 링크를 저장했는지도 알 수 없습니다. 브라우저 데이터를 지우면 링크도 함께 사라지니 가끔 JSON 백업을 받아 두세요.' }),
+        h('p', {
+          class: 'hint',
+          text: '저장 방식: ' + (DB.mode() === 'indexeddb' ? 'IndexedDB' : 'localStorage (대체 저장소)') + ' · 링크 ' + activeLinks.length + '건 · 폴더 ' + activeFolders.length + '개'
+        })
+      );
+    }
 
-      '<div class="set-block">' +
-      '<h3>🎨 화면</h3>' +
-      '<div class="field field-tight">' +
-      '<label for="s-theme">테마</label>' +
-      '<select class="input" id="s-theme">' +
-      '<option value="system"' + (settings.theme === 'system' ? ' selected' : '') + '>기기 설정 따름</option>' +
-      '<option value="light"' + (settings.theme === 'light' ? ' selected' : '') + '>라이트 모드</option>' +
-      '<option value="dark"' + (settings.theme === 'dark' ? ' selected' : '') + '>다크 모드</option>' +
-      '</select>' +
-      '</div>' +
-      '</div>' +
-
-      '<div class="set-block">' +
-      '<h3>💾 백업 · 복원</h3>' +
-      '<button type="button" class="btn" id="btn-export">⬇️ JSON 백업 내려받기</button>' +
-      '<button type="button" class="btn" id="btn-import-json">📂 JSON 백업 불러오기</button>' +
-      '<input type="file" id="file-json" accept=".json,application/json" hidden>' +
-      '<button type="button" class="btn" id="btn-import-html">🔖 브라우저 북마크 HTML 가져오기</button>' +
-      '<input type="file" id="file-html" accept=".html,.htm,text/html" hidden>' +
-      '<p class="hint">불러올 때 같은 URL이 이미 있으면 하나로 합칠지 물어봅니다. 북마크 HTML은 Chrome·Safari·Edge 등에서 내보낸 파일을 지원합니다.</p>' +
-      '</div>' +
-
-      '<div class="set-block">' +
-      '<h3>📁 폴더 관리</h3>' +
-      '<div class="input-row">' +
-      '<input class="input" id="s-new-folder" type="text" placeholder="새 폴더 이름" maxlength="40">' +
-      '<button type="button" class="btn" id="btn-add-folder">추가</button>' +
-      '</div>' +
-      folderRows +
-      '<p class="hint">폴더를 삭제해도 링크는 지워지지 않고 "폴더 없음"으로 남습니다.</p>' +
-      '</div>' +
-
-      '<div class="set-block">' +
-      '<h3>🧪 샘플 · 초기화</h3>' +
-      '<button type="button" class="btn" id="btn-samples">✨ 샘플 더미 데이터 다시 넣기</button>' +
-      '<button type="button" class="btn danger" id="btn-reset">🗑️ 전체 초기화</button>' +
-      '<p class="hint">샘플은 없는 항목만 추가합니다. 전체 초기화는 이 브라우저에 저장된 모든 링크와 폴더를 지우며 되돌릴 수 없습니다.</p>' +
-      '</div>' +
-
-      '<div class="set-block">' +
-      '<h3>📱 홈 화면 · 단축어</h3>' +
-      '<button type="button" class="btn" id="btn-guide">📲 iPhone 홈 화면 추가 & 단축어 설정 안내</button>' +
-      '</div>' +
-
-      '<p class="version-note">링크박스(LinkBox) v1.0 · 로컬 우선(Local-First) 링크 보관함</p>'
+    var root = h(
+      'div',
+      null,
+      privacyBanner,
+      buildSyncBlock(),
+      h(
+        'div',
+        { class: 'set-block' },
+        h('h3', { text: '🎨 화면' }),
+        h(
+          'div',
+          { class: 'field field-tight' },
+          h('label', { for: 's-theme', text: '테마' }),
+          h(
+            'select',
+            { class: 'input', id: 's-theme' },
+            h('option', { value: 'system', selected: settings.theme === 'system' }, '기기 설정 따름'),
+            h('option', { value: 'light', selected: settings.theme === 'light' }, '라이트 모드'),
+            h('option', { value: 'dark', selected: settings.theme === 'dark' }, '다크 모드')
+          )
+        )
+      ),
+      h(
+        'div',
+        { class: 'set-block' },
+        h('h3', { text: '💾 백업 · 복원' }),
+        h('button', { type: 'button', class: 'btn', id: 'btn-export', text: '⬇️ JSON 백업 내려받기' }),
+        h('button', { type: 'button', class: 'btn', id: 'btn-import-json', text: '📂 JSON 백업 불러오기' }),
+        h('input', { type: 'file', id: 'file-json', accept: '.json,application/json', hidden: true }),
+        h('button', { type: 'button', class: 'btn', id: 'btn-import-html', text: '🔖 브라우저 북마크 HTML 가져오기' }),
+        h('input', { type: 'file', id: 'file-html', accept: '.html,.htm,text/html', hidden: true }),
+        h('p', { class: 'hint', text: '불러올 때 같은 URL이 이미 있으면 하나로 합칠지 물어봅니다. 북마크 HTML은 Chrome·Safari·Edge 등에서 내보낸 파일을 지원합니다.' })
+      ),
+      h(
+        'div',
+        { class: 'set-block' },
+        h('h3', { text: '📁 폴더 관리' }),
+        h(
+          'div',
+          { class: 'input-row' },
+          h('input', { class: 'input', id: 's-new-folder', type: 'text', placeholder: '새 폴더 이름', maxlength: '40' }),
+          h('button', { type: 'button', class: 'btn', id: 'btn-add-folder', text: '추가' })
+        ),
+        folderRows,
+        h('p', { class: 'hint', text: '폴더를 삭제해도 링크는 지워지지 않고 "폴더 없음"으로 남습니다.' })
+      ),
+      h(
+        'div',
+        { class: 'set-block' },
+        h('h3', { text: '🧪 샘플 · 초기화' }),
+        h('button', { type: 'button', class: 'btn', id: 'btn-samples', text: '✨ 샘플 더미 데이터 다시 넣기' }),
+        h('button', { type: 'button', class: 'btn danger', id: 'btn-reset', text: '🗑️ 전체 초기화' }),
+        h('p', {
+          class: 'hint',
+          text: '샘플은 없는 항목만 추가합니다. 전체 초기화는 이 브라우저에 저장된 모든 링크·폴더·태그 학습·충돌 기록을 지우며 되돌릴 수 없습니다.' + (synced ? ' 클라우드에 동기화된 링크는 지워지지 않고 다음 동기화 때 다시 내려받습니다.' : '')
+        })
+      ),
+      h(
+        'div',
+        { class: 'set-block' },
+        h('h3', { text: '📱 홈 화면 · 단축어' }),
+        h('button', { type: 'button', class: 'btn', id: 'btn-guide', text: '📲 iPhone 홈 화면 추가 & 단축어 설정 안내' })
+      ),
+      h('p', { class: 'version-note', text: '링크박스(LinkBox) v1.1 · 로컬 우선(Local-First) 링크 보관함 · 선택적 Supabase 동기화' })
     );
+    return root;
+  }
+
+  async function refreshSettingsSheetAsync() {
+    if (sheetMode !== 'settings') return;
+    await refreshSyncSnapshot();
+    if (sheetMode !== 'settings') return;
+    var body = els.sheetBody;
+    var top = body.scrollTop;
+    body.replaceChildren(buildSettingsSheet());
+    bindSettingsSheet();
+    body.scrollTop = top;
+  }
+
+  function refreshSettingsSheet() {
+    if (sheetMode !== 'settings') return;
+    var body = els.sheetBody;
+    var top = body.scrollTop;
+    body.replaceChildren(buildSettingsSheet());
+    bindSettingsSheet();
+    body.scrollTop = top;
+  }
+
+  function bindSyncHandlers(body) {
+    var connectBtn = $('#btn-sync-connect', body);
+    if (connectBtn) {
+      connectBtn.addEventListener('click', async function () {
+        var url = $('#sync-url', body).value.trim();
+        var key = $('#sync-key', body).value.trim();
+        try {
+          SYNC.connect(url, key);
+          state.syncEditConfig = false;
+          await refreshSyncSnapshot();
+          syncMsg('연결 설정을 저장했습니다. 이제 이메일로 로그인해 주세요.', false);
+          await refreshSettingsSheetAsync();
+          await refreshSyncSnapshot();
+          syncMsg('연결 설정을 저장했습니다. 이제 이메일로 로그인해 주세요.', false);
+          toast('Supabase 연결 설정을 저장했습니다');
+        } catch (e) {
+          syncMsg(SYNC.friendlyError(e), true);
+        }
+      });
+    }
+    var cancelEdit = $('#btn-sync-cancel-edit', body);
+    if (cancelEdit) {
+      cancelEdit.addEventListener('click', function () {
+        state.syncEditConfig = false;
+        refreshSettingsSheet();
+      });
+    }
+    var editBtn = $('#btn-sync-edit', body);
+    if (editBtn) {
+      editBtn.addEventListener('click', function () {
+        state.syncEditConfig = true;
+        refreshSettingsSheet();
+      });
+    }
+    var clearBtn = $('#btn-sync-clear', body);
+    if (clearBtn) {
+      clearBtn.addEventListener('click', async function () {
+        var ok = await confirmDialog({
+          title: '연결 해제',
+          message: 'Supabase 연결 정보와 로그인 세션을 지울까요?\n이 기기의 로컬 링크는 그대로 남습니다.',
+          okText: '연결 해제'
+        });
+        if (!ok) return;
+        SYNC.disconnect();
+        state.syncEditConfig = false;
+        await refreshSyncSnapshot();
+        await refreshSettingsSheetAsync();
+        syncMsg('연결을 해제했습니다. 로컬 모드로 계속 사용할 수 있어요.', false);
+        toast('Supabase 연결을 해제했습니다');
+      });
+    }
+    var sendBtn = $('#btn-sync-send-otp', body);
+    if (sendBtn) {
+      sendBtn.addEventListener('click', async function () {
+        var email = ($('#sync-email', body) || {}).value || '';
+        state.tempSyncEmail = email.trim();
+        sendBtn.disabled = true;
+        try {
+          await SYNC.sendOtp(email.trim());
+          syncMsg('인증 메일을 보냈어요. 메일로 받은 6자리 코드를 아래에 입력해 주세요. (최대 1분 정도 걸릴 수 있어요)', false);
+        } catch (e) {
+          syncMsg(SYNC.friendlyError(e), true);
+        } finally {
+          sendBtn.disabled = false;
+        }
+      });
+    }
+    var magicBtn = $('#btn-sync-magic', body);
+    if (magicBtn) {
+      magicBtn.addEventListener('click', async function () {
+        var email2 = ($('#sync-email', body) || {}).value || '';
+        state.tempSyncEmail = email2.trim();
+        magicBtn.disabled = true;
+        try {
+          await SYNC.sendOtp(email2.trim(), { redirectTo: APP_URL });
+          syncMsg('매직링크 메일을 보냈어요. 메일의 링크를 누르면 로그인돼요. (iOS에서는 Safari로 열릴 수 있어요)', false);
+        } catch (e) {
+          syncMsg(SYNC.friendlyError(e), true);
+        } finally {
+          magicBtn.disabled = false;
+        }
+      });
+    }
+    var verifyBtn = $('#btn-sync-verify', body);
+    if (verifyBtn) {
+      verifyBtn.addEventListener('click', async function () {
+        var email3 = (($('#sync-email', body) || {}).value || state.tempSyncEmail || '').trim();
+        var code = ($('#sync-otp', body) || {}).value || '';
+        verifyBtn.disabled = true;
+        try {
+          await SYNC.verifyOtp(email3, code);
+          await refreshSyncSnapshot();
+          toast('로그인했습니다');
+          await handleSignedInFlow();
+          if (sheetMode === 'settings') await refreshSettingsSheetAsync();
+        } catch (e) {
+          syncMsg(SYNC.friendlyError(e), true);
+        } finally {
+          verifyBtn.disabled = false;
+        }
+      });
+    }
+    var nowBtn = $('#btn-sync-now', body);
+    if (nowBtn) {
+      nowBtn.addEventListener('click', async function () {
+        nowBtn.disabled = true;
+        nowBtn.textContent = '🔄 동기화 중…';
+        await runSync({ manual: true, reason: 'manual' });
+        if (sheetMode === 'settings') await refreshSettingsSheetAsync();
+      });
+    }
+    var logoutBtn = $('#btn-sync-logout', body);
+    if (logoutBtn) {
+      logoutBtn.addEventListener('click', async function () {
+        var ok = await confirmDialog({
+          title: '로그아웃',
+          message: '로그아웃할까요?\n이 기기의 로컬 데이터는 유지되어 비로그인 모드에서도 계속 볼 수 있습니다.',
+          okText: '유지하고 로그아웃'
+        });
+        if (!ok) return;
+        await SYNC.signOut();
+        await refreshSyncSnapshot();
+        updateChrome();
+        await refreshSettingsSheetAsync();
+        toast('로그아웃했습니다. 로컬 데이터는 유지됩니다.');
+      });
+    }
+    var logoutDelBtn = $('#btn-sync-logout-delete', body);
+    if (logoutDelBtn) {
+      logoutDelBtn.addEventListener('click', async function () {
+        var ok2 = await confirmDialog({
+          title: '이 기기 데이터 삭제 후 로그아웃',
+          message: '이 기기의 링크·폴더·태그 학습·충돌 기록을 삭제하고 로그아웃합니다.\nSupabase 클라우드에 동기화된 링크는 지워지지 않아요. 이 작업은 되돌릴 수 없습니다.',
+          okText: '삭제하고 로그아웃',
+          danger: true
+        });
+        if (!ok2) return;
+        var owner = state.activeOwner;
+        await SYNC.signOut();
+        try {
+          await SYNC.wipeLocalOwner(owner);
+          await SYNC.setActiveOwnerTag('local');
+        } catch (e) {}
+        state.activeOwner = 'local';
+        state.syncEditConfig = false;
+        await reloadActiveData();
+        render();
+        await refreshSyncSnapshot();
+        updateChrome();
+        await refreshSettingsSheetAsync();
+        toast('이 기기 데이터를 삭제하고 로그아웃했습니다');
+      });
+    }
+    var mergeBtn = $('#btn-sync-merge', body);
+    if (mergeBtn) {
+      mergeBtn.addEventListener('click', async function () {
+        mergeBtn.disabled = true;
+        mergeBtn.textContent = '미리보기 불러오는 중…';
+        try {
+          var s = state.syncSnap;
+          var preview = await SYNC.previewMerge(s.uid);
+          showSheet('merge', { preview: preview, resuming: (await SYNC.getMergeState()) === 'merging' });
+        } catch (e) {
+          syncMsg(SYNC.friendlyError(e), true);
+          mergeBtn.disabled = false;
+          mergeBtn.textContent = '🔀 로컬 링크 병합 미리보기';
+        }
+      });
+    }
   }
 
   function bindSettingsSheet() {
@@ -947,15 +2000,15 @@
       }).then(async function (ok) {
         if (!ok) return;
         await insertSamples();
-        render();
-        refreshSettingsSheet();
+        await refreshSettingsSheetAsync();
       });
     });
 
     $('#btn-reset', body).addEventListener('click', function () {
+      var signed = state.syncSnap && state.syncSnap.signedIn && state.activeOwner === 'user:' + state.syncSnap.uid;
       confirmDialog({
         title: '전체 초기화',
-        message: '이 브라우저에 저장된 모든 링크와 폴더를 지웁니다.\n되돌릴 수 없습니다. 필요하면 먼저 JSON 백업을 받아 두세요.',
+        message: '이 브라우저에 저장된 모든 링크와 폴더·태그 학습·충돌 기록을 지웁니다.\n되돌릴 수 없습니다. 필요하면 먼저 JSON 백업을 받아 두세요.' + (signed ? '\n클라우드에 동기화된 링크는 지워지지 않고 다음 동기화 때 다시 내려받습니다.' : ''),
         okText: '모두 지우기',
         danger: true
       }).then(async function (ok) {
@@ -967,6 +2020,8 @@
     $('#btn-guide', body).addEventListener('click', function () {
       showSheet('guide', { from: 'settings' });
     });
+
+    bindSyncHandlers(body);
   }
 
   async function handleFolderDelete(id) {
@@ -1000,71 +2055,125 @@
     toast('폴더를 삭제했습니다. 링크는 그대로 남아 있습니다.');
   }
 
-  function refreshSettingsSheet() { 
-    if (sheetMode !== 'settings') return;
-    var body = els.sheetBody;
-    var top = body.scrollTop;
-    body.innerHTML = settingsSheetHTML();
-    bindSettingsSheet();
-    body.scrollTop = top;
+  async function handleConflictRevert(id) {
+    try {
+      await SYNC.revertConflict(id);
+      await reloadActiveData();
+      render();
+      await refreshSettingsSheetAsync();
+      toast('이전 값으로 되돌렸습니다. 다음 동기화 때 반영됩니다.');
+    } catch (e) {
+      toast(SYNC.friendlyError(e), { duration: 5000 });
+    }
   }
 
   /* ============================ 가이드 시트 ============================ */
 
-  function guideSheetHTML(opts) {
+  function buildGuideSheet(opts) {
     var url = APP_URL;
     var addBase = url + '?add=';
     var example = url + '?add=링크주소&title=제목&note=메모';
-    return (
-      '<div class="set-block privacy-banner">' +
-      '<strong>주소 하나면 iPhone · Android · 태블릿 · PC 어디서나 열립니다.</strong>' +
-      '<div class="guide-url">' +
-      '<input class="input" id="g-url" type="text" readonly value="' + esc(url) + '" aria-label="링크박스 주소">' +
-      '<button type="button" class="btn primary" id="btn-copy-url">복사</button>' +
-      '</div>' +
-      '<p class="hint">이 주소를 홈 화면에 추가하면 앱처럼 열립니다. 링크 데이터는 여전히 이 기기 브라우저 안에만 저장됩니다.</p>' +
-      '</div>' +
 
-      '<div class="set-block">' +
-      '<h3>🍎 iPhone · iPad — 홈 화면에 추가</h3>' +
-      '<ol class="guide-list">' +
-      '<li>Safari에서 위 주소를 엽니다.</li>' +
-      '<li>아래쪽 <strong>공유(⬆️)</strong> 버튼을 누르고 <strong>"홈 화면에 추가"</strong>를 선택합니다.</li>' +
-      '<li>이름을 <strong>링크박스</strong>로 두고 <strong>추가</strong>를 누르면 홈 화면 아이콘으로 바로 열립니다.</li>' +
-      '</ol>' +
-      '</div>' +
-
-      '<div class="set-block">' +
-      '<h3>⌨️ iPhone 단축어 — 공유 시트에서 한 번에 저장</h3>' +
-      '<ol class="guide-list">' +
-      '<li>단축어 앱 → <strong>＋</strong> → 동작 검색에서 <strong>"URL 열기"</strong>를 추가합니다.</li>' +
-      '<li>URL 칸에 아래 주소를 넣고, 주소 바로 뒤에 <strong>"단축어 입력"</strong> 변수를 붙입니다.' +
-      '<pre class="code">' + esc(addBase) + '<mark>[단축어 입력]</mark></pre>' +
-      '<button type="button" class="btn" id="btn-copy-addbase">"?add=" 주소 복사</button></li>' +
-      '<li>단축어 이름을 <strong>링크박스 저장</strong>으로 정하고, 정보(i)에서 <strong>"공유 시트에 표시"</strong>를 켭니다.</li>' +
-      '</ol>' +
-      '<p class="hint">이제 Safari·유튜브·카톡 등 아무 곳에서 공유 → "링크박스 저장"을 누르면 저장 창이 열리고 주소가 채워집니다. 제목까지 채우려면 주소 뒤에 <code>&amp;title=</code>과 "단축어 입력"을 한 번 더 붙이세요.</p>' +
-      '</div>' +
-
-      '<div class="set-block">' +
-      '<h3>🤖 Android — 홈 화면 설치 & 공유 시트</h3>' +
-      '<ol class="guide-list">' +
-      '<li>Chrome에서 위 주소를 열고 <strong>⋮ 메뉴 → "홈 화면에 추가"</strong>(또는 "앱 설치")를 선택합니다.</li>' +
-      '<li>홈 화면의 링크박스를 한 번 실행한 뒤, 다른 앱에서 <strong>공유 → 링크박스</strong>를 고르면 저장 창이 자동으로 열립니다.</li>' +
-      '</ol>' +
-      '</div>' +
-
-      '<div class="set-block">' +
-      '<h3>🔗 주소 파라미터로 바로 저장</h3>' +
-      '<pre class="code">' + esc(example) + '</pre>' +
-      '<p class="hint">?add= 뒤의 주소가 저장 창에 미리 채워집니다. title·note는 선택이며, kind=bookmark를 붙이면 북마크로 미리 선택됩니다.</p>' +
-      '</div>' +
-
-      '<div class="sheet-actions">' +
-      (opts && opts.from === 'settings' ? '<button type="button" class="btn" id="btn-back-settings">← 설정으로</button>' : '') +
-      '<button type="button" class="btn primary" id="btn-guide-done">확인</button>' +
-      '</div>'
+    var root = h(
+      'div',
+      null,
+      h(
+        'div',
+        { class: 'set-block privacy-banner' },
+        h('strong', { text: '주소 하나면 iPhone · Android · 태블릿 · PC 어디서나 열립니다.' }),
+        h(
+          'div',
+          { class: 'guide-url' },
+          h('input', { class: 'input', id: 'g-url', type: 'text', readonly: true, value: url, 'aria-label': '링크박스 주소' }),
+          h('button', { type: 'button', class: 'btn primary', id: 'btn-copy-url', text: '복사' })
+        ),
+        h('p', { class: 'hint', text: '이 주소를 홈 화면에 추가하면 앱처럼 열립니다. 링크 데이터는 기본적으로 이 기기 브라우저 안에만 저장됩니다.' })
+      ),
+      h(
+        'div',
+        { class: 'set-block' },
+        h('h3', { text: '🍎 iPhone · iPad — 홈 화면에 추가' }),
+        h(
+          'ol',
+          { class: 'guide-list' },
+          h('li', { text: 'Safari에서 위 주소를 엽니다.' }),
+          h('li', null, '아래쪽 ', h('strong', { text: '공유(⬆️)' }), ' 버튼을 누르고 ', h('strong', { text: '"홈 화면에 추가"' }), '를 선택합니다.'),
+          h('li', null, '이름을 ', h('strong', { text: '링크박스' }), '로 두고 ', h('strong', { text: '추가' }), '를 누르면 홈 화면 아이콘으로 바로 열립니다.')
+        )
+      ),
+      h(
+        'div',
+        { class: 'set-block' },
+        h('h3', { text: '⌨️ iPhone 단축어 — 공유 시트에서 한 번에 저장' }),
+        h(
+          'ol',
+          { class: 'guide-list' },
+          h('li', null, '단축어 앱 → ', h('strong', { text: '＋' }), ' → 동작 검색에서 ', h('strong', { text: '"URL 열기"' }), '를 추가합니다.'),
+          h(
+            'li',
+            null,
+            'URL 칸에 아래 주소를 넣고, 주소 바로 뒤에 ',
+            h('strong', { text: '"단축어 입력"' }),
+            ' 변수를 붙입니다.',
+            h('pre', { class: 'code' }, addBase, h('mark', { text: '[단축어 입력]' })),
+            h('button', { type: 'button', class: 'btn', id: 'btn-copy-addbase', text: '"?add=" 주소 복사' })
+          ),
+          h('li', null, '단축어 이름을 ', h('strong', { text: '링크박스 저장' }), '으로 정하고, 정보(i)에서 ', h('strong', { text: '"공유 시트에 표시"' }), '를 켭니다.')
+        ),
+        h('p', {
+          class: 'hint',
+          text: '이제 Safari·유튜브·카톡 등 아무 곳에서 공유 → "링크박스 저장"을 누르면 저장 창이 열리고 주소가 채워집니다. 제목까지 채우려면 주소 뒤에 &title=과 "단축어 입력"을 한 번 더 붙이세요.'
+        })
+      ),
+      h(
+        'div',
+        { class: 'set-block' },
+        h('h3', { text: '🤖 Android — 홈 화면 설치 & 공유 시트' }),
+        h(
+          'ol',
+          { class: 'guide-list' },
+          h('li', null, 'Chrome에서 위 주소를 열고 ', h('strong', { text: '⋮ 메뉴 → "홈 화면에 추가"' }), '(또는 "앱 설치")를 선택합니다.'),
+          h('li', null, '홈 화면의 링크박스를 한 번 실행한 뒤, 다른 앱에서 ', h('strong', { text: '공유 → 링크박스' }), '를 고르면 저장 창이 자동으로 열립니다.')
+        ),
+        h('p', { class: 'hint', text: '공유 시트에는 PWA를 설치한 경우에만 나타납니다. 공유 텍스트에 링크가 여러 개면 첫 번째 1개만 저장 창에 불러옵니다.' })
+      ),
+      h(
+        'div',
+        { class: 'set-block' },
+        h('h3', { text: '📱 iOS Safari ↔ 홈 화면 PWA 저장소 분리 안내' }),
+        h('p', {
+          class: 'hint',
+          text: '같은 주소여도 Safari와 홈 화면 앱의 저장소(IndexedDB·로그인 세션)는 서로 달라요. Safari에서 로그인해도 홈 화면 앱에서는 다시 로그인해야 하고, 매직링크는 Safari로 열릴 수 있어요. 홈 화면 앱에서도 같은 이메일로 한 번 로그인해 주세요. 로그인하면 두 곳의 링크가 동기화로 합쳐져요. 홈 화면에 추가하면 앱처럼 열리고 7일 미사용 시 브라우저가 저장소를 비울 수 있는 위험도 줄어요.'
+        })
+      ),
+      h(
+        'div',
+        { class: 'set-block' },
+        h('h3', { text: '☁️ Supabase 무료 동기화 · 일시중지 안내' }),
+        h('p', {
+          class: 'hint',
+          text: '무료 Supabase 프로젝트는 1주일 동안 DB 활동이 적으면 자동으로 일시중지돼요. 경고 메일을 받으면 대시보드에서 프로젝트를 열거나 앱을 한 번 실행해 주세요. 일시중지돼도 1년 안에 대시보드의 Resume으로 그대로 되돌릴 수 있어요. 앱을 열 때 보내는 활동 ping은 일시중지를 낮추는 시도일 뿐 보장되지 않아요.'
+        }),
+        h('p', {
+          class: 'hint',
+          text: '동기화는 설정(⚙️)에서 본인 프로젝트 URL과 Publishable(Anon) 공개 키를 넣어야만 켜집니다. service_role·secret 키는 절대 넣지 마세요.'
+        })
+      ),
+      h(
+        'div',
+        { class: 'set-block' },
+        h('h3', { text: '🔗 주소 파라미터로 바로 저장' }),
+        h('pre', { class: 'code', text: example }),
+        h('p', { class: 'hint', text: '?add= 뒤의 주소가 저장 창에 미리 채워집니다. title·note는 선택이며, kind=bookmark를 붙이면 북마크로 미리 선택됩니다.' })
+      ),
+      h(
+        'div',
+        { class: 'sheet-actions' },
+        opts && opts.from === 'settings' ? h('button', { type: 'button', class: 'btn', id: 'btn-back-settings', text: '← 설정으로' }) : null,
+        h('button', { type: 'button', class: 'btn primary', id: 'btn-guide-done', text: '확인' })
+      )
     );
+    return root;
   }
 
   function bindGuideSheet() {
@@ -1085,12 +2194,104 @@
     var back = $('#btn-back-settings', body);
     if (back) {
       back.addEventListener('click', function () {
-        showSheet('settings');
+        openSettingsSheet();
       });
     }
     var gUrl = $('#g-url', body);
     gUrl.addEventListener('focus', function () {
       gUrl.select();
+    });
+  }
+
+  /* ============================ 병합 시트 ============================ */
+
+  function buildMergeSheet(opts) {
+    var p = opts.preview || { total: 0, merged: 0, upload: 0, reissued: 0, tombstones: 0 };
+    var root = h(
+      'div',
+      null,
+      h(
+        'div',
+        { class: 'set-block privacy-banner' },
+        h('strong', { text: opts.resuming ? '중단된 로컬 링크 병합을 이어서 진행합니다.' : '로그인한 계정에 로컬 링크를 병합할 준비가 됐어요.' }),
+        h('p', {
+          class: 'hint',
+          text: '로컬에만 있던 링크가 계정으로 올라가며, 같은 URL은 하나로 합쳐집니다. 병합 전에 미리보기를 확인하고 [병합하기]를 눌러야 진행돼요.'
+        })
+      ),
+      h(
+        'div',
+        { class: 'set-block merge-stats' },
+        h('p', { class: 'merge-line', id: 'merge-line', text: '로컬 ' + p.total + '건 → 중복 병합 ' + p.merged + '건 · 새로 올림 ' + p.upload + '건 · id 재발급 ' + p.reissued + '건 · 톰스톤 ' + p.tombstones + '건' }),
+        h('ul', { class: 'merge-rules' },
+          h('li', { text: '같은 링크: 메모는 더 긴 것, 태그는 합집합, 북마크 우선, 제목은 더 긴 것' }),
+          h('li', { text: '어느 한쪽에든 삭제(톰스톤)가 있으면 삭제 유지 — 충돌 기록에서 되돌릴 수 있어요' }),
+          h('li', { text: 'id가 같은데 URL이 다르면 로컬 링크에 새 id를 발급해 서버 행을 덮지 않아요' })
+        ),
+        h('p', { class: 'merge-progress', id: 'merge-progress', role: 'status', hidden: true })
+      ),
+      h(
+        'div',
+        { class: 'sheet-actions' },
+        h('button', { type: 'button', class: 'btn', id: 'btn-merge-cancel', text: '나중에' }),
+        h('button', { type: 'button', class: 'btn primary', id: 'btn-merge-start', text: opts.resuming ? '이어서 병합하기' : '병합하기' })
+      )
+    );
+    return root;
+  }
+
+  function bindMergeSheet(opts) {
+    var body = els.sheetBody;
+    var cancelBtn = $('#btn-merge-cancel', body);
+    var startBtn = $('#btn-merge-start', body);
+    var progress = $('#merge-progress', body);
+    cancelBtn.addEventListener('click', function () {
+      hideSheet();
+      refreshSyncSnapshot().then(updateSyncStatusDom);
+    });
+    startBtn.addEventListener('click', async function () {
+      var s = state.syncSnap || (await refreshSyncSnapshot());
+      var uid = s.uid;
+      if (!uid) {
+        try {
+          var sess = await SYNC.getSession();
+          uid = sess && sess.user ? sess.user.id : '';
+        } catch (e) {}
+      }
+      if (!uid) {
+        progress.hidden = false;
+        progress.textContent = '로그인 세션을 확인하지 못했어요. 다시 로그인해 주세요.';
+        return;
+      }
+      cancelBtn.disabled = true;
+      startBtn.disabled = true;
+      startBtn.textContent = '병합 중…';
+      progress.hidden = false;
+      progress.textContent = '병합 준비 중…';
+      try {
+        await SYNC.performMerge(uid, function (pr) {
+          if (pr.step === 'prepare') {
+            progress.textContent = '서버 링크를 불러오는 중… (' + pr.total + '건)';
+          } else {
+            progress.textContent = '병합 중 ' + pr.done + ' / ' + pr.total + (pr.title ? ' · ' + pr.title.slice(0, 40) : '');
+          }
+        });
+        state.activeOwner = 'user:' + uid;
+        await reloadActiveData();
+        render();
+        await refreshSyncSnapshot();
+        hideSheet();
+        updateChrome();
+        toast('로컬 링크를 계정에 병합했습니다 (' + opts.preview.total + '건)');
+        await runSync({ reason: 'merge' });
+      } catch (e) {
+        progress.hidden = false;
+        progress.textContent = SYNC.friendlyError(e);
+        cancelBtn.disabled = false;
+        startBtn.disabled = false;
+        startBtn.textContent = opts.resuming ? '이어서 병합하기' : '병합하기';
+        await refreshSyncSnapshot();
+      }
     });
   }
 
@@ -1105,7 +2306,7 @@
     });
     var data = {
       app: 'LinkBox',
-      version: '1.0',
+      version: '1.1',
       schema: 1,
       exportedAt: new Date().toISOString(),
       folders: activeFolders,
@@ -1181,9 +2382,9 @@
 
   function decodeEntities(s) {
     try {
-      var ta = document.createElement('textarea');
-      ta.innerHTML = s;
-      return ta.value;
+      // DOMParser는 스크립트를 실행하지 않는다. 텍스트 노드만 꺼내 엔티티를 디코딩한다.
+      var doc = new DOMParser().parseFromString('<body>' + String(s || '') + '</body>', 'text/html');
+      return doc.body ? doc.body.textContent || '' : '';
     } catch (e) {
       return String(s || '')
         .replace(/&amp;/g, '&')
@@ -1203,14 +2404,14 @@
       var hm = attrs.match(/href\s*=\s*"([^"]*)"|href\s*=\s*'([^']*)'|href\s*=\s*([^\s>]+)/i);
       if (!hm) continue;
       var href = decodeEntities(hm[1] || hm[2] || hm[3] || '').trim();
-      if (!/^https?:\/\//i.test(href)) continue;
+      if (!URLX.cleanUrl(href)) continue;
       var am = attrs.match(/add_date\s*=\s*"(\d+)"/i);
       var title = decodeEntities(String(m[2]).replace(/<[^>]+>/g, ' '))
         .replace(/\s+/g, ' ')
         .trim();
       out.push({
         url: href,
-        title: title || SRC.hostOf(href),
+        title: title || URLX.hostOf(href),
         kind: 'bookmark',
         createdAt: am ? validISO(Number(am[1])) : null
       });
@@ -1245,7 +2446,8 @@
         createdAt: validISO(rf.createdAt) || now,
         updatedAt: now,
         deletedAt: null,
-        syncState: 'local'
+        syncState: 'local',
+        ownerTag: state.activeOwner
       };
       folderByName[name.toLowerCase()] = nf;
       if (rf.id) folderIdMap[rf.id] = nf.id;
@@ -1261,8 +2463,13 @@
         return;
       }
       var rawUrl = typeof r === 'string' ? r : r.url || r.href || '';
-      var url = normalizeUrl(rawUrl);
+      var url = cleanUrl(typeof rawUrl === 'string' ? extractUrlFromText(rawUrl) : rawUrl);
       if (!url) {
+        invalid++;
+        return;
+      }
+      var norm = normalizeUrl(url);
+      if (!norm) {
         invalid++;
         return;
       }
@@ -1270,19 +2477,22 @@
       var kind = r && (r.kind === 'bookmark' || r.kind === 'temp') ? r.kind : r && r.bookmark ? 'bookmark' : defaultKind;
       var tags = [];
       if (r && Array.isArray(r.tags)) {
-        tags = r.tags
-          .map(function (t) {
-            return String(t).trim();
-          })
-          .filter(Boolean);
+        tags = parseTags(
+          r.tags
+            .map(function (t) {
+              return String(t).trim();
+            })
+            .join(',')
+        );
       } else if (r && typeof r.tags === 'string') {
         tags = parseTags(r.tags);
       }
       var createdAt = validISO(r && (r.createdAt || r.addedAt)) || now;
       incoming.push({
         url: url,
-        title: (title || SRC.hostOf(url)).slice(0, 300),
-        note: r && typeof r.note === 'string' ? r.note : '',
+        urlNorm: norm,
+        title: (title || URLX.hostOf(url)).slice(0, 300),
+        note: r && typeof r.note === 'string' ? r.note.slice(0, 2000) : '',
         kind: kind,
         read: !!(r && r.read),
         pinned: !!(r && r.pinned),
@@ -1305,7 +2515,7 @@
       if (!l.deletedAt) existingMap[urlKey(l.url)] = l;
     });
     var dupCount = incoming.filter(function (inc) {
-      return !!existingMap[urlKey(inc.url)];
+      return !!existingMap[inc.urlNorm];
     }).length;
     var merge = true;
     if (dupCount > 0) {
@@ -1322,31 +2532,39 @@
     var added = 0;
     var merged = 0;
     var toPut = [];
+    var cloudWrites = [];
     var usedIds = {};
     state.links.forEach(function (l) {
       usedIds[l.id] = true;
     });
     incoming.forEach(function (inc) {
-      var k = urlKey(inc.url);
+      var k = inc.urlNorm;
       var hit = merge ? existingMap[k] : null;
       if (hit) {
+        var prevHit = cloneLink(hit);
         mergeInto(hit, inc);
         hit.updatedAt = now;
         hit.syncState = 'local';
         toPut.push(hit);
+        cloudWrites.push({ link: hit, patch: diffCloud(prevHit, hit), opts: {} });
         merged++;
         return;
       }
       var rec = Object.assign({}, inc, {
         id: DB.uuid(),
         deletedAt: null,
-        syncState: 'local'
+        syncState: 'local',
+        ownerTag: state.activeOwner,
+        version: null,
+        serverUpdatedAt: null,
+        deviceId: null
       });
       if (usedIds[rec.id]) rec.id = DB.uuid();
       usedIds[rec.id] = true;
       state.links.push(rec);
       existingMap[k] = rec;
       toPut.push(rec);
+      cloudWrites.push({ link: rec, patch: {}, opts: { isInsert: true } });
       added++;
     });
 
@@ -1355,6 +2573,10 @@
       await DB.bulkPutFolders(newFolders);
     }
     await DB.bulkPutLinks(toPut);
+    for (var ci = 0; ci < cloudWrites.length; ci++) {
+      var cw = cloudWrites[ci];
+      if (state.activeOwner !== 'local') await SYNC.enqueueLinkWrite(cw.link, cw.patch, cw.opts);
+    }
 
     render();
     refreshSettingsSheet();
@@ -1366,7 +2588,7 @@
 
   async function insertSamples(opts) {
     opts = opts || {};
-    var built = SAMPLES.build(new Date());
+    var built = SAMPLES.build(new Date(), state.activeOwner);
     var existingUrlKeys = {};
     state.links.forEach(function (l) {
       if (!l.deletedAt) existingUrlKeys[urlKey(l.url)] = true;
@@ -1402,6 +2624,11 @@
     if (newLinks.length) {
       state.links.push.apply(state.links, newLinks);
       await DB.bulkPutLinks(newLinks);
+      if (state.activeOwner !== 'local') {
+        for (var i = 0; i < newLinks.length; i++) {
+          await SYNC.enqueueLinkWrite(newLinks[i], {}, { isInsert: true });
+        }
+      }
     }
     if (!opts.silent) {
       render();
@@ -1415,6 +2642,10 @@
     await DB.clearAll();
     try {
       await DB.metaSet('seeded', true);
+      if (state.activeOwner !== 'local') {
+        await DB.syncMetaRemove('cursor:' + state.activeOwner);
+        await DB.syncMetaRemove('tagCursor:' + state.activeOwner);
+      }
     } catch (e) {}
     state.links = [];
     state.folders = [];
@@ -1427,6 +2658,9 @@
     hideSheet();
     render();
     toast('전체 초기화했습니다');
+    if (state.activeOwner !== 'local' && state.syncSnap && state.syncSnap.signedIn) {
+      SYNC.scheduleSync(800);
+    }
   }
 
   /* ============================ 목록 렌더링 ============================ */
@@ -1474,7 +2708,7 @@
           l.note,
           l.url,
           (l.tags || []).join(' '),
-          SRC.hostOf(l.url),
+          URLX.hostOf(l.url),
           folderNameById[l.folderId] || '',
           src.label
         ]
@@ -1493,9 +2727,9 @@
     return items;
   }
 
-  function cardHTML(l) {
+  function cardEl(l) {
     var src = SRC.sourceByKey(l.source) || SRC.detectSource(l.url);
-    var host = SRC.hostOf(l.url);
+    var host = URLX.hostOf(l.url);
     var folder = null;
     if (l.folderId) {
       folder =
@@ -1503,94 +2737,143 @@
           return f.id === l.folderId && !f.deletedAt;
         }) || null;
     }
-    var safe = normalizeUrl(l.url) || '#';
-    var tagsHTML = (l.tags || [])
-      .map(function (t) {
-        return '<span class="chip tag">' + esc(t) + '</span>';
-      })
-      .join('');
+    var safe = cleanUrl(l.url) || '';
+    var tagsNodes = (l.tags || []).map(function (t) {
+      return h('span', { class: 'chip tag', text: t });
+    });
     var kindPill =
       l.kind === 'bookmark'
-        ? '<span class="pill bookmark">⭐ 북마크</span>'
-        : '<span class="pill ' + (l.read ? 'read' : 'unread') + '">' + (l.read ? '✓ 읽음' : '안 봄') + '</span>';
+        ? h('span', { class: 'pill bookmark', text: '⭐ 북마크' })
+        : h('span', { class: 'pill ' + (l.read ? 'read' : 'unread'), text: l.read ? '✓ 읽음' : '안 봄' });
     var moveBtn =
       l.kind === 'temp'
-        ? '<button type="button" class="btn" data-act="promote">⭐ 북마크로 승격</button>'
-        : '<button type="button" class="btn" data-act="demote">📥 임시로 이동</button>';
+        ? h('button', { type: 'button', class: 'btn', 'data-act': 'promote', text: '⭐ 북마크로 승격' })
+        : h('button', { type: 'button', class: 'btn', 'data-act': 'demote', text: '📥 임시로 이동' });
     var readBtn =
       l.kind === 'temp'
-        ? '<button type="button" class="btn" data-act="read" aria-pressed="' + (l.read ? 'true' : 'false') + '">' + (l.read ? '↩ 안 봄으로' : '✓ 읽음(정리)') + '</button>'
-        : '';
+        ? h('button', {
+            type: 'button',
+            class: 'btn',
+            'data-act': 'read',
+            'aria-pressed': l.read ? 'true' : 'false',
+            text: l.read ? '↩ 안 봄으로' : '✓ 읽음(정리)'
+          })
+        : null;
     var rel = fmtRelative(l.createdAt);
     var fullDate = fmtDate(l.createdAt);
 
-    return (
-      '<article class="card' + (l.pinned ? ' pinned' : '') + '" data-id="' + esc(l.id) + '">' +
-      '<div class="card-top">' +
-      srcBadgeHTML(src) +
-      '<div class="card-icons">' +
-      '<button type="button" class="icon-btn" data-act="pin" aria-label="' + (l.pinned ? '상단 고정 해제' : '상단 고정') + '" aria-pressed="' + (l.pinned ? 'true' : 'false') + '" title="' + (l.pinned ? '상단 고정 해제' : '상단 고정') + '">📌</button>' +
-      '<button type="button" class="icon-btn" data-act="edit" aria-label="편집" title="편집">✏️</button>' +
-      '<button type="button" class="icon-btn" data-act="delete" aria-label="삭제" title="삭제">🗑️</button>' +
-      '</div>' +
-      '</div>' +
-      '<a class="card-title" href="' + esc(safe) + '" target="_blank" rel="noopener noreferrer">' + esc(l.title) + '</a>' +
-      '<div class="card-host"><span aria-hidden="true">🌐</span><span class="host-text">' + esc(host || l.url) + '</span></div>' +
-      (l.note ? '<p class="card-note">' + esc(l.note) + '</p>' : '') +
-      (folder || tagsHTML
-        ? '<div class="chip-row">' + (folder ? '<span class="chip folder">📁 ' + esc(folder.name) + '</span>' : '') + tagsHTML + '</div>'
-        : '') +
-      '<div class="card-meta">' + kindPill + '<span class="meta-time" title="' + esc(fullDate) + '">' + esc(rel) + ' 저장</span></div>' +
-      '<div class="card-actions">' +
-      '<a class="btn primary" href="' + esc(safe) + '" target="_blank" rel="noopener noreferrer" data-act="open">↗ 원본 열기</a>' +
-      '<button type="button" class="btn" data-act="copy">🔗 URL 복사</button>' +
-      moveBtn +
-      readBtn +
-      '</div>' +
-      '</article>'
+    var meta = h(
+      'div',
+      { class: 'card-meta' },
+      kindPill,
+      h('span', { class: 'meta-time', title: fullDate, text: rel + ' 저장' })
+    );
+
+    var chipRow =
+      folder || tagsNodes.length
+        ? h(
+            'div',
+            { class: 'chip-row' },
+            folder ? h('span', { class: 'chip folder', text: '📁 ' + folder.name }) : null,
+            tagsNodes
+          )
+        : null;
+
+    return h(
+      'article',
+      { class: 'card' + (l.pinned ? ' pinned' : ''), 'data-id': l.id },
+      h(
+        'div',
+        { class: 'card-top' },
+        srcBadge(src),
+        h(
+          'div',
+          { class: 'card-icons' },
+          h('button', {
+            type: 'button',
+            class: 'icon-btn',
+            'data-act': 'pin',
+            'aria-label': l.pinned ? '상단 고정 해제' : '상단 고정',
+            'aria-pressed': l.pinned ? 'true' : 'false',
+            title: l.pinned ? '상단 고정 해제' : '상단 고정',
+            text: '📌'
+          }),
+          h('button', { type: 'button', class: 'icon-btn', 'data-act': 'edit', 'aria-label': '편집', title: '편집', text: '✏️' }),
+          h('button', { type: 'button', class: 'icon-btn', 'data-act': 'delete', 'aria-label': '삭제', title: '삭제', text: '🗑️' })
+        )
+      ),
+      h('a', { class: 'card-title', href: safe || '#', target: '_blank', rel: 'noopener noreferrer', text: l.title }),
+      h('div', { class: 'card-host' }, h('span', { 'aria-hidden': 'true', text: '🌐' }), h('span', { class: 'host-text', text: host || l.url })),
+      l.note ? h('p', { class: 'card-note', text: l.note }) : null,
+      chipRow,
+      meta,
+      h(
+        'div',
+        { class: 'card-actions' },
+        h('a', { class: 'btn primary', href: safe || '#', target: '_blank', rel: 'noopener noreferrer', 'data-act': 'open', text: '↗ 원본 열기' }),
+        h('button', { type: 'button', class: 'btn', 'data-act': 'copy', text: '🔗 URL 복사' }),
+        moveBtn,
+        readBtn
+      )
     );
   }
 
-  function emptyHTML(totalCount, counts) {
+  function emptyEl(totalCount, counts) {
     if (totalCount === 0) {
-      return (
-        '<div class="empty-big" aria-hidden="true">📦</div>' +
-        '<h3>아직 저장한 링크가 없습니다</h3>' +
-        '<p>URL 하나면 어느 기기에서나 바로 열리고,<br>모든 링크는 이 기기 브라우저 안에만 저장됩니다.</p>' +
-        '<div class="empty-actions">' +
-        '<button type="button" class="btn primary" data-empty-act="add">＋ 첫 링크 추가</button>' +
-        '<button type="button" class="btn" data-empty-act="samples">✨ 샘플 데이터 넣기</button>' +
-        '</div>'
+      return h(
+        'div',
+        { class: 'empty-inner' },
+        h('div', { class: 'empty-big', 'aria-hidden': 'true', text: '📦' }),
+        h('h3', { text: '아직 저장한 링크가 없습니다' }),
+        h('p', { text: 'URL 하나면 어느 기기에서나 바로 열리고, 모든 링크는 이 기기 브라우저 안에만 저장됩니다.' }),
+        h(
+          'div',
+          { class: 'empty-actions' },
+          h('button', { type: 'button', class: 'btn primary', 'data-empty-act': 'add', text: '＋ 첫 링크 추가' }),
+          h('button', { type: 'button', class: 'btn', 'data-empty-act': 'samples', text: '✨ 샘플 데이터 넣기' })
+        )
       );
     }
     if (state.tab === 'temp' && counts.temp === 0) {
-      return (
-        '<div class="empty-big" aria-hidden="true">📥</div>' +
-        '<h3>임시 보관이 비어 있습니다</h3>' +
-        '<p>잠깐 볼 링크를 임시 보관에 담아 두고,<br>마음에 들면 ⭐ 북마크로 승격하세요.</p>' +
-        '<div class="empty-actions">' +
-        '<button type="button" class="btn primary" data-empty-act="add">＋ 링크 추가</button>' +
-        '<button type="button" class="btn" data-empty-act="go-bookmark">⭐ 북마크 ' + counts.bookmark + '건 보기</button>' +
-        '</div>'
+      return h(
+        'div',
+        { class: 'empty-inner' },
+        h('div', { class: 'empty-big', 'aria-hidden': 'true', text: '📥' }),
+        h('h3', { text: '임시 보관이 비어 있습니다' }),
+        h('p', { text: '잠깐 볼 링크를 임시 보관에 담아 두고, 마음에 들면 ⭐ 북마크로 승격하세요.' }),
+        h(
+          'div',
+          { class: 'empty-actions' },
+          h('button', { type: 'button', class: 'btn primary', 'data-empty-act': 'add', text: '＋ 링크 추가' }),
+          h('button', { type: 'button', class: 'btn', 'data-empty-act': 'go-bookmark', text: '⭐ 북마크 ' + counts.bookmark + '건 보기' })
+        )
       );
     }
     if (state.tab === 'bookmark' && counts.bookmark === 0) {
-      return (
-        '<div class="empty-big" aria-hidden="true">⭐</div>' +
-        '<h3>북마크가 비어 있습니다</h3>' +
-        '<p>임시 보관에 있던 링크를 "⭐ 북마크로 승격"하면 여기에 모입니다.</p>' +
-        '<div class="empty-actions">' +
-        '<button type="button" class="btn primary" data-empty-act="go-temp">📥 임시 보관 ' + counts.temp + '건 보기</button>' +
-        '</div>'
+      return h(
+        'div',
+        { class: 'empty-inner' },
+        h('div', { class: 'empty-big', 'aria-hidden': 'true', text: '⭐' }),
+        h('h3', { text: '북마크가 비어 있습니다' }),
+        h('p', { text: '임시 보관에 있던 링크를 "⭐ 북마크로 승격"하면 여기에 모입니다.' }),
+        h(
+          'div',
+          { class: 'empty-actions' },
+          h('button', { type: 'button', class: 'btn primary', 'data-empty-act': 'go-temp', text: '📥 임시 보관 ' + counts.temp + '건 보기' })
+        )
       );
     }
-    return (
-      '<div class="empty-big" aria-hidden="true">🔎</div>' +
-      '<h3>조건에 맞는 링크가 없습니다</h3>' +
-      '<p>검색어나 필터를 바꿔 보세요.</p>' +
-      '<div class="empty-actions">' +
-      '<button type="button" class="btn primary" data-empty-act="reset-filters">필터 초기화</button>' +
-      '</div>'
+    return h(
+      'div',
+      { class: 'empty-inner' },
+      h('div', { class: 'empty-big', 'aria-hidden': 'true', text: '🔎' }),
+      h('h3', { text: '조건에 맞는 링크가 없습니다' }),
+      h('p', { text: '검색어나 필터를 바꿔 보세요.' }),
+      h(
+        'div',
+        { class: 'empty-actions' },
+        h('button', { type: 'button', class: 'btn primary', 'data-empty-act': 'reset-filters', text: '필터 초기화' })
+      )
     );
   }
 
@@ -1635,17 +2918,17 @@
     ) {
       state.folderId = 'all';
     }
-    els.folderFilter.innerHTML =
-      '<option value="all">폴더: 전체</option>' +
+    setChildren(els.folderFilter, [
+      h('option', { value: 'all', text: '폴더: 전체' }),
       activeFolders
         .slice()
         .sort(function (a, b) {
           return a.name.localeCompare(b.name, 'ko');
         })
         .map(function (f) {
-          return '<option value="' + esc(f.id) + '">' + esc(f.name) + ' (' + (folderCounts[f.id] || 0) + ')</option>';
+          return h('option', { value: f.id, text: f.name + ' (' + (folderCounts[f.id] || 0) + ')' });
         })
-        .join('');
+    ]);
     els.folderFilter.value = state.folderId;
 
     // 출처 필터 옵션
@@ -1658,15 +2941,14 @@
       return SRC.sourceOrder(a) - SRC.sourceOrder(b);
     });
     if (state.source !== 'all' && !srcCounts[state.source]) state.source = 'all';
-    els.sourceFilter.innerHTML =
-      '<option value="all">출처: 전체</option>' +
-      srcKeys
-        .map(function (k) {
-          var s = SRC.sourceByKey(k);
-          var optLabel = s.icon && s.icon !== s.label ? s.icon + ' ' + s.label : s.label;
-          return '<option value="' + esc(k) + '">' + esc(optLabel) + ' (' + srcCounts[k] + ')</option>';
-        })
-        .join('');
+    setChildren(els.sourceFilter, [
+      h('option', { value: 'all', text: '출처: 전체' }),
+      srcKeys.map(function (k) {
+        var s = SRC.sourceByKey(k);
+        var optLabel = s.icon && s.icon !== s.label ? s.icon + ' ' + s.label : s.label;
+        return h('option', { value: k, text: optLabel + ' (' + srcCounts[k] + ')' });
+      })
+    ]);
     els.sourceFilter.value = state.source;
 
     // 태그 칩
@@ -1681,14 +2963,19 @@
     });
     if (state.tag && !tagCounts[state.tag]) state.tag = null;
     els.tagsRow.hidden = tagList.length === 0;
-    els.tagsRow.innerHTML = tagList
-      .map(function (t) {
-        return (
-          '<button type="button" class="chip-btn tag-chip" data-tag="' + esc(t) + '" aria-pressed="' + (state.tag === t ? 'true' : 'false') + '">#' +
-          esc(t) + ' <span class="chip-n">' + tagCounts[t] + '</span></button>'
+    setChildren(els.tagsRow, tagList.map(function (t) {
+        return h(
+          'button',
+          {
+            type: 'button',
+            class: 'chip-btn tag-chip',
+            'data-tag': t,
+            'aria-pressed': state.tag === t ? 'true' : 'false'
+          },
+          '#' + t + ' ',
+          h('span', { class: 'chip-n', text: String(tagCounts[t]) })
         );
-      })
-      .join('');
+      }));
 
     // 정렬·보기 상태
     els.sort.value = state.sort;
@@ -1704,13 +2991,13 @@
     var items = getFiltered(activeLinks, activeFolders);
     els.list.className = 'list ' + (state.view === 'list' ? 'list-view' : 'grid');
     if (items.length === 0) {
-      els.list.innerHTML = '';
+      els.list.replaceChildren();
       els.empty.hidden = false;
-      els.empty.innerHTML = emptyHTML(activeLinks.length, counts);
+      els.empty.replaceChildren(emptyEl(activeLinks.length, counts));
     } else {
       els.empty.hidden = true;
-      els.empty.innerHTML = '';
-      els.list.innerHTML = items.map(cardHTML).join('');
+      els.empty.replaceChildren();
+      setChildren(els.list, items.map(cardEl));
     }
 
     var qActive = !!state.q.trim();
@@ -1814,11 +3101,24 @@
 
     // 카드 액션
     els.list.addEventListener('click', handleListClick);
+    // 외부 링크 클릭 직전 스킴 재검증 (target=_blank 링크 포함, 새 탭 열기 auxclick 포함)
+    var guardExternalLink = function (e) {
+      var a = e.target.closest ? e.target.closest('a') : null;
+      if (!a) return;
+      var href = a.getAttribute('href');
+      if (!href || !URLX.isSafeHttpUrl(href)) {
+        e.preventDefault();
+        e.stopPropagation();
+        toast('안전한 http(s) 주소만 열 수 있어요.');
+      }
+    };
+    els.list.addEventListener('click', guardExternalLink, true);
+    els.list.addEventListener('auxclick', guardExternalLink, true);
 
     // 상단 버튼
     els.btnTheme.addEventListener('click', toggleTheme);
     els.btnSettings.addEventListener('click', function () {
-      showSheet('settings');
+      openSettingsSheet();
     });
 
     // FAB
@@ -1826,11 +3126,16 @@
       openAddSheet({});
     });
 
-    // 시트 내부 위임(설정의 폴더 삭제 버튼 등 — 시트가 다시 그려져도 한 번만 연결)
+    // 시트 내부 위임(설정의 폴더 삭제·충돌 되돌리기 버튼 등 — 시트가 다시 그려져도 한 번만 연결)
     els.sheetBody.addEventListener('click', function (e) {
       var delBtn = e.target.closest('[data-del-folder]');
       if (delBtn && sheetMode === 'settings') {
         handleFolderDelete(delBtn.getAttribute('data-del-folder'));
+        return;
+      }
+      var revBtn = e.target.closest('[data-revert-conflict]');
+      if (revBtn && sheetMode === 'settings') {
+        handleConflictRevert(revBtn.getAttribute('data-revert-conflict'));
       }
     });
 
@@ -1895,6 +3200,24 @@
       if (mq.addEventListener) mq.addEventListener('change', onChange);
       else if (mq.addListener) mq.addListener(onChange);
     }
+
+    // 모바일 ?add= / share_target 재확인 이벤트
+    document.addEventListener('visibilitychange', function () {
+      if (document.visibilityState === 'visible') {
+        handleLaunchParams();
+        autoSync('visible');
+      }
+    });
+    window.addEventListener('focus', function () {
+      handleLaunchParams();
+      autoSync('focus');
+    });
+    window.addEventListener('pageshow', function (e) {
+      if (e.persisted) handleLaunchParams();
+    });
+    window.addEventListener('online', function () {
+      autoSync('online');
+    });
   }
 
   async function handleListClick(e) {
@@ -1908,7 +3231,7 @@
     var actEl = e.target.closest('[data-act]');
     if (!actEl) return;
     var act = actEl.getAttribute('data-act');
-    if (act === 'open') return; // <a target=_blank> 기본 동작
+    if (act === 'open') return; // <a target=_blank> 기본 동작 (캡처 단계에서 스킴 재검증)
 
     e.preventDefault();
 
@@ -1920,7 +3243,7 @@
 
     if (act === 'promote') {
       link.kind = 'bookmark';
-      await touch(link);
+      await touch(link, { bucket: 'bookmark' });
       render();
       toast('⭐ 북마크로 승격했습니다', {
         actionLabel: '북마크 보기',
@@ -1935,7 +3258,7 @@
 
     if (act === 'demote') {
       link.kind = 'temp';
-      await touch(link);
+      await touch(link, { bucket: 'temp' });
       render();
       toast('📥 임시 보관으로 옮겼습니다', {
         actionLabel: '임시 보관 보기',
@@ -1977,42 +3300,154 @@
 
   /* ============================ URL 파라미터 (?add= / 공유 타깃) ============================ */
 
+  function readLastLaunch() {
+    try {
+      var raw = JSON.parse(sessionStorage.getItem(LAST_LAUNCH_KEY) || 'null');
+      return raw && typeof raw === 'object' ? raw : null;
+    } catch (e) {
+      return null;
+    }
+  }
+  function writeLastLaunch(key) {
+    try {
+      sessionStorage.setItem(LAST_LAUNCH_KEY, JSON.stringify({ key: key, at: Date.now() }));
+    } catch (e) {}
+  }
+  function clearLaunchQuery() {
+    try {
+      history.replaceState(null, '', location.pathname + location.hash);
+    } catch (e) {}
+  }
+
+  function revealLink(link) {
+    if (!link) return;
+    state.tab = link.kind === 'bookmark' ? 'bookmark' : 'temp';
+    resetListFilters();
+    render();
+    var cards = $all('.card', els.list);
+    var target = null;
+    for (var i = 0; i < cards.length; i++) {
+      if (cards[i].getAttribute('data-id') === link.id) {
+        target = cards[i];
+        break;
+      }
+    }
+    if (target) {
+      try {
+        target.scrollIntoView({ block: 'center', behavior: 'smooth' });
+      } catch (e) {}
+      target.classList.add('flash');
+      setTimeout(function () {
+        target.classList.remove('flash');
+      }, 2200);
+    }
+  }
+
   function handleLaunchParams() {
+    if (!location.search) return;
     var p = new URLSearchParams(location.search);
     var hasAdd = p.has('add');
-    var rawUrl = p.get('add');
     var urlParam = p.get('url');
     var textParam = p.get('text') || '';
-    var title = (p.get('title') || '').trim();
-    var note = (p.get('note') || '').trim();
-    var fromShare = false;
+    var titleParam = p.get('title') || '';
+    var noteParam = p.get('note') || '';
+    var hasShare = !hasAdd && !!(urlParam || textParam);
+    if (!hasAdd && !hasShare) return;
 
+    var rawKey = location.search;
+    var prev = readLastLaunch();
+    if (lastLaunch.key === rawKey && Date.now() - lastLaunch.at < 3000) return;
+    if (prev && prev.key === rawKey && Date.now() - prev.at < 3000) return;
+
+    var rawUrl = null;
+    var fromShare = false;
+    var shareCount = 0;
+
+    if (hasAdd) {
+      rawUrl = p.get('add');
+      if (rawUrl != null) {
+        var v = rawUrl;
+        if (!/^https?:\/\//i.test(v.trim())) {
+          try {
+            v = decodeURIComponent(v);
+          } catch (e) {
+            /* 인코딩 안 된 값은 원문 사용 */
+          }
+        }
+        rawUrl = v;
+      }
+    }
     if ((rawUrl == null || !rawUrl.trim()) && urlParam) {
       rawUrl = urlParam;
       fromShare = true;
     }
     if ((rawUrl == null || !rawUrl.trim()) && textParam) {
-      var m = textParam.match(/https?:\/\/[^\s]+/i);
-      if (m) {
-        rawUrl = m[0];
+      var urls = URLX.extractUrls(textParam);
+      shareCount = urls.length;
+      if (urls.length) {
+        rawUrl = urls[0];
         fromShare = true;
-        if (!title && textParam.trim() !== m[0]) title = textParam.replace(m[0], '').trim();
       }
     }
-    if (!hasAdd && !fromShare) return;
-    if (rawUrl == null) return;
+    if (!hasAdd && textParam) {
+      var allUrls = URLX.extractUrls(textParam);
+      if (allUrls.length > shareCount) shareCount = allUrls.length;
+    }
+    if (rawUrl == null) {
+      clearLaunchQuery();
+      return;
+    }
 
-    var prefillUrl = extractUrlFromText(rawUrl);
+    var url = cleanUrl(rawUrl);
+    var norm = url ? normalizeUrl(url) : '';
+    clearLaunchQuery();
+    lastLaunch = { key: rawKey, at: Date.now() };
+    writeLastLaunch(rawKey);
+
+    if (!url || !norm) {
+      toast('http(s) 주소만 저장할 수 있어요.', { duration: 5000 });
+      return;
+    }
+
+    var title = titleParam.trim();
     if (/^https?:\/\//i.test(title)) title = '';
+    if (fromShare && !title && textParam) {
+      var without = textParam;
+      URLX.extractUrls(textParam).forEach(function (u) {
+        without = without.split(u).join(' ');
+      });
+      without = without.replace(/\s+/g, ' ').trim();
+      if (without && without.length <= 200) title = without;
+    }
+    var note = noteParam.trim();
     var kind = p.get('kind') === 'bookmark' ? 'bookmark' : 'temp';
 
-    try {
-      history.replaceState(null, '', location.pathname);
-    } catch (e) {}
+    // 정규화 URL 중복 감지: 새로 저장하지 않고 "이미 저장된 링크예요" 안내 + 기존 링크로 이동 선택
+    var dup = null;
+    for (var i = 0; i < state.links.length; i++) {
+      var l = state.links[i];
+      if (l.deletedAt) continue;
+      if ((URLX.normalizeUrl(l.url) || l.urlNorm || '') === norm) {
+        dup = l;
+        break;
+      }
+    }
+    if (dup) {
+      toast('이미 저장된 링크예요: 「' + dup.title + '」', {
+        duration: 6500,
+        actionLabel: '기존 링크 보기',
+        onAction: function () {
+          revealLink(dup);
+        }
+      });
+      return;
+    }
 
+    var shareInfo = fromShare && shareCount > 1 ? { count: shareCount } : null;
     showSheet('add', {
-      prefill: { url: prefillUrl, title: title, note: note, kind: kind },
-      fromShare: fromShare || hasAdd
+      prefill: { url: url, title: title, note: note, kind: kind },
+      fromShare: true,
+      shareInfo: shareInfo
     });
   }
 
@@ -2054,7 +3489,8 @@
       sheetTitle: $('#sheet-title'),
       sheetBody: $('#sheet-body'),
       sheetClose: $('#sheet-close'),
-      confirmBackdrop: $('#confirm-backdrop')
+      confirmBackdrop: $('#confirm-backdrop'),
+      privacyNote: $('#privacy-note')
     };
 
     state.view = settings.view === 'list' ? 'list' : 'card';
@@ -2063,11 +3499,13 @@
 
     try {
       await DB.init();
-      var loaded = await Promise.all([DB.getAllLinks(), DB.getAllFolders()]);
-      state.links = loaded[0] || [];
-      state.folders = loaded[1] || [];
+      await SYNC.init();
+      try {
+        SYNC.handleAuthRedirect();
+      } catch (e) {}
+      await reloadActiveData();
     } catch (err) {
-      if (window.console && console.error) console.error('[LinkBox] 데이터 불러오기 실패', err);
+      if (window.console && console.error) console.error('[LinkBox] 데이터 불러오기 실패', err && err.message ? err.message : err);
       state.links = [];
       state.folders = [];
     }
@@ -2078,18 +3516,44 @@
       var activeCount = state.links.filter(function (l) {
         return !l.deletedAt;
       }).length;
-      if (!seeded && activeCount === 0) {
+      if (!seeded && activeCount === 0 && state.activeOwner === 'local') {
         await insertSamples({ silent: true });
       }
       if (!seeded) await DB.metaSet('seeded', true);
     } catch (err) {
-      if (window.console && console.warn) console.warn('[LinkBox] 샘플 적재 중 문제', err);
+      if (window.console && console.warn) console.warn('[LinkBox] 샘플 적재 중 문제', err && err.message ? err.message : err);
     }
 
+    await refreshSyncSnapshot();
     bindGlobal();
     render();
+    updateChrome();
     handleLaunchParams();
     registerSW();
+
+    // 홈 화면 추가 시 저장소 보존 요청(지원 시)
+    try {
+      if (navigator.storage && typeof navigator.storage.persist === 'function') {
+        navigator.storage.persist().catch(function () {});
+      }
+    } catch (e) {}
+
+    // 동기화 완료 알림 (다른 탭·병합·수동 동기화)
+    SYNC.onSynced(function (info) {
+      if (info && info.reason === 'broadcast') {
+        maybeReloadAfterSync();
+      }
+      refreshSyncSnapshot().then(function () {
+        updateSyncStatusDom();
+        updateChrome();
+      });
+    });
+
+    if (state.syncSnap && state.syncSnap.signedIn) {
+      handleSignedInFlow().catch(function (e) {
+        if (window.console && console.warn) console.warn('[LinkBox] 로그인 상태 처리 중 문제', e && e.message ? e.message : e);
+      });
+    }
   }
 
   if (document.readyState === 'loading') {

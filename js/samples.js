@@ -95,9 +95,11 @@
     }
   ];
 
-  function build(now) {
+  function build(now, ownerTag) {
     var DB = global.LinkBoxDB;
     var SRC = global.LinkBoxSources;
+    var URLX = global.LinkBoxUrl;
+    var owner = ownerTag || 'local';
     var nowMs = now ? now.getTime() : Date.now();
     var baseISO = new Date(nowMs - 40 * DAY).toISOString();
 
@@ -108,7 +110,8 @@
         createdAt: baseISO,
         updatedAt: baseISO,
         deletedAt: null,
-        syncState: 'local'
+        syncState: 'local',
+        ownerTag: owner
       };
     });
 
@@ -120,9 +123,11 @@
     var links = ITEMS.map(function (it) {
       var createdMs = nowMs - (it.ageDays || 0) * DAY - (it.ageHours || 0) * HOUR;
       var iso = new Date(createdMs).toISOString();
+      var urlNorm = URLX && URLX.normalizeUrl ? URLX.normalizeUrl(it.url) : it.url;
       return {
         id: DB.uuid(),
         url: it.url,
+        urlNorm: urlNorm || it.url,
         title: it.title,
         note: it.note || '',
         kind: it.kind,
@@ -134,7 +139,11 @@
         createdAt: iso,
         updatedAt: iso,
         deletedAt: null,
-        syncState: 'local'
+        syncState: 'local',
+        ownerTag: owner,
+        version: null,
+        serverUpdatedAt: null,
+        deviceId: null
       };
     });
 
