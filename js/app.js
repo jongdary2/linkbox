@@ -1840,7 +1840,7 @@
         state.tempSyncEmail = email.trim();
         sendBtn.disabled = true;
         try {
-          await SYNC.sendOtp(email.trim());
+          await SYNC.sendOtp(email.trim(), { redirectTo: APP_URL });
           syncMsg('인증 메일을 보냈어요. 메일로 받은 6자리 코드를 아래에 입력해 주세요. (최대 1분 정도 걸릴 수 있어요)', false);
         } catch (e) {
           syncMsg(SYNC.friendlyError(e), true);

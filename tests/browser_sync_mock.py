@@ -69,6 +69,7 @@ class MockSupabase:
         self.tick = 0
         self.fail_post = False
         self.tag_event_posts = []
+        self.otp_requests = []
         self.fk_failures = 0
         self.check_failures = 0
 
@@ -192,6 +193,7 @@ class MockSupabase:
                 body = None
 
         if path == "/auth/v1/otp":
+            self.otp_requests.append({"query": {k: v[0] if len(v) == 1 else v for k, v in q.items()}, "body": body})
             self.fulfill_json(route, 200, {})
             return
         if path == "/auth/v1/verify":
@@ -356,6 +358,11 @@ def main():
             page.click("#btn-sync-send-otp")
             page.wait_for_timeout(150)
             check("인증 메일을 보냈어요" in page.locator("#sync-msg").inner_text(), "OTP 메일 요청(모의 /auth/v1/otp)")
+            check(
+                len(mock.otp_requests) == 1
+                and mock.otp_requests[-1]["query"].get("redirect_to") == base,
+                f"6자리 코드 OTP 요청에 redirect_to=앱 주소가 붙어 나감 (기대 {base}, 실제 {mock.otp_requests[-1]['query'] if mock.otp_requests else 'NONE'})",
+            )
             page.fill("#sync-otp", "123456")
             page.click("#btn-sync-verify")
             page.wait_for_selector("#btn-merge-start", timeout=5000)

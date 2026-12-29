@@ -44,7 +44,7 @@
 - `js/sync.js` — Supabase 무료 동기화 준비(선택형). 외부 라이브러리·CDN을 쓰지 않고 `/auth/v1/*`, `/rest/v1/*`만 직접 호출(CSP `script-src 'self'`, `connect-src 'self' https://*.supabase.co`).
 - `js/samples.js` — 샘플 12건에 `urlNorm`·`ownerTag`·동기화 메타 필드 추가(내용·개수 동일).
 - `supabase/schema.sql` — v3 확정 SQL(테이블·서버 트리거·RLS·revoke/grant).
-- `sw.js` — 캐시 버전 `linkbox-v1.1.0`, 새 JS 전부 캐시 목록에 반영.
+- `sw.js` — 캐시 버전 `linkbox-v1.1.1`, 새 JS 전부 캐시 목록에 반영.
 - `css/styles.css` — 추천 칩·동기화·충돌 기록·병합 UI 스타일.
 
 ## 🗂 데이터 스키마 (IndexedDB `linkbox`, v2)
@@ -143,7 +143,7 @@ js/tag-recommender.js    0원 한국어 태그 자동 추천·학습
 js/sync.js               선택적 Supabase Auth/REST 동기화 클라이언트
 js/app.js                UI·상태·백업·공유 파라미터 처리
 manifest.webmanifest     PWA 매니페스트 (share_target GET 포함)
-sw.js                    서비스 워커 (오프라인 캐시 v1.1.0)
+sw.js                    서비스 워커 (오프라인 캐시 v1.1.1)
 supabase/schema.sql      Supabase SQL 스키마 · 트리거 · RLS (자리표시자만)
 tests/                   단위·브라우저 스모크 테스트
 icons/                   앱 아이콘 (192/512/maskable/apple-touch)

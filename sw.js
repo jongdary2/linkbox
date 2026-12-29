@@ -6,7 +6,7 @@
  *   './?title=...&text=...&url=...' 내비게이션도 index.html로 응답한다.
  * - Supabase(다른 출처) 요청은 가로채지 않는다.
  */
-var CACHE = 'linkbox-v1.1.0';
+var CACHE = 'linkbox-v1.1.1';
 
 var ASSETS = [
   './',
@@ -19,7 +19,7 @@ var ASSETS = [
   './js/samples.js?v=1.1.0',
   './js/tag-recommender.js?v=1.1.0',
   './js/sync.js?v=1.1.0',
-  './js/app.js?v=1.1.0',
+  './js/app.js?v=1.1.1',
   './manifest.webmanifest',
   './icons/icon.svg',
   './icons/icon-192.png',
